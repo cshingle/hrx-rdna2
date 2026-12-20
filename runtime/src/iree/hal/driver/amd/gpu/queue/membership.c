@@ -7,6 +7,7 @@
 #include "iree/hal/driver/amd/gpu/queue/membership.h"
 
 #include "iree/async/frontier_tracker.h"
+#include "iree/base/threading/thread.h"
 #include "iree/hal/driver/amd/gpu/queue/family_spec.h"
 #include "iree/hal/driver/amd/status.h"
 
@@ -35,9 +36,8 @@ struct iree_hal_amd_gpu_queue_slot_t {
   // Older stable coordinate; the link never changes after installation.
   iree_hal_amd_gpu_queue_slot_t* next;
   // Borrowed queue; construction publishes this before worker installation.
-  // LIVE slots admit trims and frontier growth. DRAINING, QUIESCING, and
-  // PRESERVED slots admit profiling and terminal inspection. Removal joins
-  // borrowers before native shutdown.
+  // New operations borrow only open LIVE generations. Closing leaves the
+  // accepted generation installed until its work and borrowers retire.
   iree_hal_queue_t* queue;
   // Native causal coordinate; source indices additionally skip device services.
   uint32_t ordinal;
@@ -49,13 +49,42 @@ struct iree_hal_amd_gpu_queue_slot_t {
   // Lifecycle operations borrowing queue/cache state under slots_mutex.
   // Ordinary submission and retirement never touch this count.
   uint32_t borrowers;
+  // Failure notifications that may invalidate an unlocked idle observation.
+  uint32_t failure_notifications;
+  // This generation may still write to the device profile. Protected by
+  // slots_mutex and cleared at idle even if native removal takes longer.
+  bool profiled;
   // Native cell ownership survives the producer and its callback records.
   iree_hal_amd_gpu_signal_cache_t signals;
 };
 
-// Construction and removal exclude all new borrowers. Draining excludes new
-// trims and growth; profiling and terminal callbacks may still inspect the
-// accepted generation.
+// All families share coordinates, but only dispatch queues can use an
+// instrumented image or its shadow.
+static iree_hal_amd_gpu_tsan_registry_t* iree_hal_amd_gpu_queue_slot_tsan(
+    const iree_hal_amd_gpu_queue_slot_t* slot) {
+  if (slot->membership->tsan &&
+      iree_any_bit_set(slot->family->base.spec->role_flags,
+                       IREE_HAL_QUEUE_FAMILY_ROLE_FLAG_DISPATCH)) {
+    return slot->membership->tsan;
+  }
+  return NULL;
+}
+
+// Final release closes the protocol before transferring the slot to DRAINING.
+// Checking its bit under slots_mutex orders a new borrow against both steps:
+// a borrow admitted before close must return before removal can claim idle.
+static iree_hal_queue_t* iree_hal_amd_gpu_queue_slot_borrow_locked(
+    iree_hal_amd_gpu_queue_slot_t* slot) {
+  if (slot->state != IREE_HAL_AMD_GPU_QUEUE_SLOT_LIVE ||
+      !amdf_status_is_ok(iree_hal_amd_gpu_completion_query_status(
+          slot->membership->completion)) ||
+      slot->family->lifecycle->is_closed(slot->queue)) {
+    return NULL;
+  }
+  ++slot->borrowers;
+  return slot->queue;
+}
+
 static bool iree_hal_amd_gpu_queue_slot_is_unborrowed(void* user_data) {
   iree_hal_amd_gpu_queue_slot_t* slot = user_data;
   iree_slim_mutex_lock(&slot->membership->slots_mutex);
@@ -255,20 +284,16 @@ static void iree_hal_amd_gpu_queue_membership_source_joined(void* user_data) {
   }
 }
 
-// Rebuild only the spare callback table, preserving retained sources' order.
-// Quiescing queues retain a disabled completion position until their exact
-// callback joins outside membership exclusion. Coherent observation is bounded;
-// neither worker keeps the old table after its handoff returns.
-static amdf_status_t iree_hal_amd_gpu_queue_membership_rebind(
-    iree_hal_amd_gpu_queue_membership_t* membership) {
-  iree_hal_amd_gpu_queue_sources_t* sources = membership->sources;
-  const uint32_t next = sources->active ^ 1;
-  iree_hal_amd_gpu_publication_source_t* publication =
-      sources->publication[next];
-  iree_hal_amd_gpu_completion_source_t* completion = sources->completion[next];
-  memset(publication, 0, sources->capacity * sizeof(*publication));
-  memset(completion, 0, sources->capacity * sizeof(*completion));
+uint32_t iree_hal_amd_gpu_queue_membership_write_sources(
+    iree_hal_amd_gpu_queue_membership_t* membership,
+    iree_hal_amd_gpu_publication_source_t* publication,
+    iree_hal_amd_gpu_completion_source_t* completion) {
+  // A terminal broadcast starts at source zero. Deliver ready diagnostics
+  // before any queue can fail issued work and wake its application waiters.
   uint32_t completion_count = 0;
+  if (membership->feedback_source.fn) {
+    completion[completion_count++] = membership->feedback_source;
+  }
   for (uint32_t i = 0; i < membership->provisioned_count; ++i) {
     publication[i] =
         iree_hal_amd_gpu_queue_lifecycle(membership->provisioned[i])
@@ -298,12 +323,32 @@ static amdf_status_t iree_hal_amd_gpu_queue_membership_rebind(
     }
     completion[completion_count++] = source;
   }
-  completion[completion_count++] = (iree_hal_amd_gpu_completion_source_t){
-      .fn = iree_hal_amd_gpu_queue_membership_retire_released,
-      .user_data = membership};
-  memcpy(completion + completion_count, membership->completion_tail,
-         membership->completion_tail_count * sizeof(*completion));
-  completion_count += membership->completion_tail_count;
+  if (membership->sources) {
+    completion[completion_count++] = (iree_hal_amd_gpu_completion_source_t){
+        .fn = iree_hal_amd_gpu_queue_membership_retire_released,
+        .user_data = membership};
+  }
+  if (membership->shutdown_source.fn) {
+    completion[completion_count++] = membership->shutdown_source;
+  }
+  return completion_count;
+}
+
+// Rebuild only the spare callback table, preserving retained sources' order.
+// Quiescing queues retain a disabled completion position until their exact
+// callback joins outside membership exclusion.
+static amdf_status_t iree_hal_amd_gpu_queue_membership_rebind(
+    iree_hal_amd_gpu_queue_membership_t* membership) {
+  iree_hal_amd_gpu_queue_sources_t* sources = membership->sources;
+  const uint32_t next = sources->active ^ 1;
+  iree_hal_amd_gpu_publication_source_t* publication =
+      sources->publication[next];
+  iree_hal_amd_gpu_completion_source_t* completion = sources->completion[next];
+  memset(publication, 0, sources->capacity * sizeof(*publication));
+  memset(completion, 0, sources->capacity * sizeof(*completion));
+  const uint32_t completion_count =
+      iree_hal_amd_gpu_queue_membership_write_sources(membership, publication,
+                                                      completion);
   iree_hal_amd_gpu_publication_set_sources(
       membership->publication,
       iree_min(membership->provisioned_count + membership->slot_count +
@@ -324,11 +369,17 @@ static amdf_status_t iree_hal_amd_gpu_queue_membership_rebind(
              : AMDF_STATUS_OK;
 }
 
+// One entry per inclusive queue coordinate plus feedback, released queues,
+// and shutdown. The publication table needs only two non-queue entries.
+static uint32_t iree_hal_amd_gpu_queue_slot_source_capacity(
+    const iree_hal_amd_gpu_queue_slot_t* slot) {
+  return slot->ordinal + 1 + 3;
+}
+
 static bool iree_hal_amd_gpu_queue_membership_sources_ready(void* user_data) {
   iree_hal_amd_gpu_queue_slot_t* slot = user_data;
   iree_hal_amd_gpu_queue_membership_t* membership = slot->membership;
-  const uint32_t required =
-      slot->ordinal + 2 + IREE_ARRAYSIZE(membership->completion_tail);
+  const uint32_t required = iree_hal_amd_gpu_queue_slot_source_capacity(slot);
   iree_slim_mutex_lock(&membership->mutex);
   const bool ready =
       (membership->sources && membership->sources->capacity >= required) ||
@@ -347,10 +398,7 @@ static bool iree_hal_amd_gpu_queue_membership_sources_ready(void* user_data) {
 static iree_status_t iree_hal_amd_gpu_queue_membership_reserve_sources(
     iree_hal_amd_gpu_queue_slot_t* slot) {
   iree_hal_amd_gpu_queue_membership_t* membership = slot->membership;
-  // One entry per inclusive queue coordinate, the permanent retirement source,
-  // and the maximum completion tail. The publication table is strictly smaller.
-  const uint32_t required =
-      slot->ordinal + 2 + IREE_ARRAYSIZE(membership->completion_tail);
+  const uint32_t required = iree_hal_amd_gpu_queue_slot_source_capacity(slot);
   iree_status_t status = iree_ok_status();
   while (iree_status_is_ok(status) &&
          (!membership->sources || membership->sources->capacity < required)) {
@@ -483,6 +531,7 @@ iree_hal_amd_gpu_queue_membership_retire_one(
        slot = slot->next) {
     iree_slim_mutex_lock(&membership->slots_mutex);
     const iree_hal_amd_gpu_queue_slot_state_t state = slot->state;
+    const uint32_t failure_notifications = slot->failure_notifications;
     iree_hal_queue_t* candidate_queue =
         slot->borrowers == 0 &&
                 (state == IREE_HAL_AMD_GPU_QUEUE_SLOT_DRAINING ||
@@ -497,6 +546,26 @@ iree_hal_amd_gpu_queue_membership_retire_one(
     if (state == IREE_HAL_AMD_GPU_QUEUE_SLOT_DRAINING) {
       ready = terminal || iree_hal_amd_gpu_queue_lifecycle(candidate_queue)
                               ->is_idle(candidate_queue);
+      if (ready) {
+        // A failure callback can enqueue a publisher wake and return its
+        // borrow entirely within is_idle. Claim removal only if the proof
+        // still holds. A racing borrow's return wakes another retirement turn.
+        iree_slim_mutex_lock(&membership->slots_mutex);
+        ready = slot->borrowers == 0 &&
+                slot->failure_notifications == failure_notifications;
+        const bool ending_profile =
+            ready && slot->profiled && !membership->profile;
+        if (ready) {
+          slot->state = IREE_HAL_AMD_GPU_QUEUE_SLOT_REMOVING;
+          slot->profiled = false;
+        }
+        iree_slim_mutex_unlock(&membership->slots_mutex);
+        if (ending_profile) {
+          // The last accepted record is visible. Ending the session need
+          // not wait for callback wrapper tails or native destruction.
+          iree_notification_post(&membership->notification, IREE_ALL_WAITERS);
+        }
+      }
     } else {
       const iree_hal_amd_gpu_completion_source_t source =
           iree_hal_amd_gpu_queue_lifecycle(candidate_queue)
@@ -543,8 +612,11 @@ iree_hal_amd_gpu_queue_membership_retire_one(
   }
   uint64_t completed_epoch = 0;
   if (amdf_status_is_ok(status)) {
-    iree_hal_amd_gpu_tsan_registry_remove_queue(membership->tsan,
-                                                selected->ordinal);
+    iree_hal_amd_gpu_tsan_registry_t* tsan =
+        iree_hal_amd_gpu_queue_slot_tsan(selected);
+    if (tsan) {
+      iree_hal_amd_gpu_tsan_registry_remove_queue(tsan, selected->ordinal);
+    }
     completed_epoch =
         iree_hal_amd_gpu_queue_lifecycle(queue)->completed_epoch(queue);
     iree_hal_amd_gpu_queue_lifecycle(queue)->set_release(queue, NULL, NULL);
@@ -610,13 +682,11 @@ static bool iree_hal_amd_gpu_queue_membership_retire_released(
                           iree_memory_order_acquire) != 0;
 }
 
-static bool iree_hal_amd_gpu_queue_membership_release(void* user_data,
-                                                      iree_hal_queue_t* queue) {
+static void iree_hal_amd_gpu_queue_membership_release(void* user_data) {
   iree_hal_amd_gpu_queue_slot_t* slot = user_data;
   iree_hal_amd_gpu_queue_membership_t* membership = slot->membership;
-  // Some protocols wake the shared event while closing. Final reference
-  // ownership excludes new public calls, so close before membership exclusion.
-  iree_hal_amd_gpu_queue_lifecycle(queue)->close(queue);
+  // The protocol has closed admission. Hand the zero-reference generation
+  // to retirement without joining its accepted work or lifecycle borrowers.
   iree_slim_mutex_lock(&membership->mutex);
   iree_slim_mutex_lock(&membership->slots_mutex);
   slot->state = IREE_HAL_AMD_GPU_QUEUE_SLOT_DRAINING;
@@ -635,9 +705,6 @@ static bool iree_hal_amd_gpu_queue_membership_release(void* user_data,
           membership->context, status, "GPU released queue retirement wake");
     }
   }
-  // The stable slot now owns this zero-reference object. The completion or
-  // terminal device owner clears this callback before the real destruction.
-  return false;
 }
 
 static bool iree_hal_amd_gpu_queue_slot_frontiers_available(void* user_data) {
@@ -690,18 +757,18 @@ static iree_status_t iree_hal_amd_gpu_queue_membership_reserve_frontiers(
     }
     for (uint32_t i = 0;
          i < membership->provisioned_count && iree_status_is_ok(status); ++i) {
-      status = iree_hal_amd_gpu_queue_lifecycle(membership->provisioned[i])
-                   ->reserve_frontiers(membership->provisioned[i], count,
-                                       &membership->notification);
+      iree_hal_queue_t* queue = membership->provisioned[i];
+      const iree_hal_amd_gpu_queue_lifecycle_t* lifecycle =
+          iree_hal_amd_gpu_queue_lifecycle(queue);
+      if (!lifecycle->is_closed(queue)) {
+        status = lifecycle->reserve_frontiers(queue, count,
+                                              &membership->notification);
+      }
     }
     for (iree_hal_amd_gpu_queue_slot_t* slot = head;
          slot && iree_status_is_ok(status); slot = slot->next) {
       iree_slim_mutex_lock(&membership->slots_mutex);
-      iree_hal_queue_t* queue =
-          slot->state == IREE_HAL_AMD_GPU_QUEUE_SLOT_LIVE ? slot->queue : NULL;
-      if (queue) {
-        ++slot->borrowers;
-      }
+      iree_hal_queue_t* queue = iree_hal_amd_gpu_queue_slot_borrow_locked(slot);
       iree_slim_mutex_unlock(&membership->slots_mutex);
       if (queue) {
         status = iree_hal_amd_gpu_queue_lifecycle(queue)->reserve_frontiers(
@@ -883,6 +950,31 @@ static iree_status_t iree_hal_amd_gpu_queue_membership_reserve_slot(
   return status;
 }
 
+// The caller joins public work. Its final signal can precede the last host
+// access to the session. Join that tail and exclude any concurrent trim before
+// changing the queue's capture state. Failure transfers the join to the
+// terminal owner, which can only proceed once we return the lifecycle borrow.
+static iree_status_t iree_hal_amd_gpu_queue_membership_profile_queue(
+    iree_hal_amd_gpu_queue_membership_t* membership, iree_hal_queue_t* queue,
+    iree_hal_amd_gpu_profile_t* profile) {
+  const iree_hal_amd_gpu_queue_lifecycle_t* lifecycle =
+      iree_hal_amd_gpu_queue_lifecycle(queue);
+  iree_status_t status = iree_ok_status();
+  amdf_status_t observation =
+      iree_hal_amd_gpu_completion_query_status(membership->completion);
+  while (amdf_status_is_ok(observation) &&
+         (!lifecycle->is_idle(queue) ||
+          !lifecycle->try_set_profile(queue, profile, &status))) {
+    iree_thread_yield();
+    observation =
+        iree_hal_amd_gpu_completion_query_status(membership->completion);
+  }
+  return amdf_status_is_ok(observation)
+             ? status
+             : IREE_HAL_AMD_STATUS_FROM_AMDF(
+                   observation, "GPU profiling after observer failure");
+}
+
 static iree_status_t iree_hal_amd_gpu_queue_membership_acquire_internal(
     iree_hal_amd_gpu_queue_membership_t* membership,
     iree_hal_amd_gpu_queue_family_t* family,
@@ -944,6 +1036,26 @@ static iree_status_t iree_hal_amd_gpu_queue_membership_acquire_internal(
     status = IREE_HAL_AMD_STATUS_FROM_AMDF(
         iree_hal_amd_gpu_queue_membership_rebind(membership),
         "GPU acquired queue source wake");
+    if (iree_status_is_ok(status) && membership->profile) {
+      // Public begin/end are serialized with acquisition. The session remains
+      // valid while this private queue configures native timestamps and
+      // storage.
+      iree_hal_amd_gpu_profile_t* profile = membership->profile;
+      iree_slim_mutex_unlock(&membership->mutex);
+      status = iree_hal_amd_gpu_queue_membership_profile_queue(membership,
+                                                               queue, profile);
+      iree_slim_mutex_lock(&membership->mutex);
+    }
+    iree_hal_amd_gpu_tsan_registry_t* tsan =
+        iree_hal_amd_gpu_queue_slot_tsan(slot);
+    if (iree_status_is_ok(status) && tsan) {
+      // CONSTRUCTING owns this coordinate throughout shadow allocation and
+      // code publication, including rollback after a failed placement.
+      iree_slim_mutex_unlock(&membership->mutex);
+      status = iree_hal_amd_gpu_tsan_registry_add_queue(
+          tsan, ordinal, queue, family->lifecycle->is_closed);
+      iree_slim_mutex_lock(&membership->mutex);
+    }
     // CONSTRUCTING excludes this private queue from global frontier visits.
     // Catch up outside membership exclusion before publishing LIVE; a growth
     // begun during native construction must not miss the new queue.
@@ -957,14 +1069,6 @@ static iree_status_t iree_hal_amd_gpu_queue_membership_acquire_internal(
           queue, frontier_count, &membership->notification);
       iree_slim_mutex_lock(&membership->mutex);
     }
-    if (iree_status_is_ok(status) && membership->profile) {
-      status = iree_hal_amd_gpu_queue_lifecycle(queue)->set_profile(
-          queue, membership->profile);
-    }
-    if (iree_status_is_ok(status)) {
-      status =
-          iree_hal_amd_gpu_tsan_registry_add_queue(membership->tsan, ordinal);
-    }
     if (iree_status_is_ok(status)) {
       status = IREE_HAL_AMD_STATUS_FROM_AMDF(
           iree_hal_amd_gpu_completion_query_status(membership->completion),
@@ -974,6 +1078,7 @@ static iree_status_t iree_hal_amd_gpu_queue_membership_acquire_internal(
   if (slot) {
     iree_slim_mutex_lock(&membership->slots_mutex);
     if (queue) {
+      slot->profiled = membership->profile && iree_status_is_ok(status);
       slot->state = IREE_HAL_AMD_GPU_QUEUE_SLOT_LIVE;
     } else {
       slot->state = IREE_HAL_AMD_GPU_QUEUE_SLOT_VACANT;
@@ -1009,68 +1114,89 @@ iree_status_t iree_hal_amd_gpu_queue_membership_acquire_after_retiring_capacity(
       out_queue);
 }
 
-typedef struct iree_hal_amd_gpu_queue_profile_borrow_t {
-  // Stable membership slot holding one lifecycle borrow.
-  iree_hal_amd_gpu_queue_slot_t* slot;
-  // Exact queue generation protected by the slot borrow.
-  iree_hal_queue_t* queue;
-} iree_hal_amd_gpu_queue_profile_borrow_t;
+static bool iree_hal_amd_gpu_queue_slot_profile_joined(void* user_data) {
+  iree_hal_amd_gpu_queue_slot_t* slot = user_data;
+  iree_slim_mutex_lock(&slot->membership->slots_mutex);
+  const bool joined = !slot->profiled;
+  iree_slim_mutex_unlock(&slot->membership->slots_mutex);
+  // A native failure transfers the last-writer proof to terminal host join.
+  return joined || !amdf_status_is_ok(iree_hal_amd_gpu_completion_query_status(
+                       slot->membership->completion));
+}
 
-// Publishes the policy consumed by constructing queues, then snapshots every
-// existing queue generation that can still use profile state. Stable slot
-// borrows let cold native transitions run without membership exclusion: queue
-// retirement can make progress, while destruction waits for the borrow return.
+// Publish the policy for new constructors and visit one open generation at
+// a time. A closed producer keeps its session through accepted retirement;
+// end waits on the stable slot without borrowing or reconfiguring its queue.
 static iree_status_t iree_hal_amd_gpu_queue_membership_apply_profile(
     iree_hal_amd_gpu_queue_membership_t* membership,
     iree_hal_amd_gpu_profile_t* profile) {
-  iree_hal_amd_gpu_queue_profile_borrow_t
-      borrows[IREE_HAL_AMD_GPU_QUEUE_COORDINATE_CAPACITY];
-  iree_host_size_t borrow_count = 0;
-
   iree_slim_mutex_lock(&membership->mutex);
+  const bool ending = !profile && membership->profile;
   membership->profile = profile;
-  iree_slim_mutex_lock(&membership->slots_mutex);
-  for (iree_hal_amd_gpu_queue_slot_t* slot = membership->slots; slot;
-       slot = slot->next) {
-    const bool accessible =
-        slot->state == IREE_HAL_AMD_GPU_QUEUE_SLOT_LIVE ||
-        slot->state == IREE_HAL_AMD_GPU_QUEUE_SLOT_DRAINING ||
-        slot->state == IREE_HAL_AMD_GPU_QUEUE_SLOT_QUIESCING ||
-        slot->state == IREE_HAL_AMD_GPU_QUEUE_SLOT_PRESERVED;
-    if (!accessible) {
-      continue;
-    }
-    IREE_ASSERT(slot->queue,
-                "profile-accessible slot must own a queue generation");
-    IREE_ASSERT(borrow_count < IREE_ARRAYSIZE(borrows),
-                "queue coordinate capacity bounds profile borrows");
-    ++slot->borrowers;
-    borrows[borrow_count++] = (iree_hal_amd_gpu_queue_profile_borrow_t){
-        .slot = slot,
-        .queue = slot->queue,
-    };
-  }
-  iree_slim_mutex_unlock(&membership->slots_mutex);
+  iree_hal_amd_gpu_queue_slot_t* head = membership->slots;
   iree_slim_mutex_unlock(&membership->mutex);
+  if (!profile && !ending) {
+    return iree_ok_status();
+  }
 
   iree_status_t status = iree_ok_status();
-  // Disabling visits every live queue even after an error: session destruction
-  // must never leave a queue borrowing freed host capture storage.
-  for (uint32_t i = 0; i < membership->provisioned_count &&
+  bool terminal = !amdf_status_is_ok(
+      iree_hal_amd_gpu_completion_query_status(membership->completion));
+  for (uint32_t i = 0; !terminal && i < membership->provisioned_count &&
                        (!profile || iree_status_is_ok(status));
        ++i) {
-    status = iree_status_join(
-        status, iree_hal_amd_gpu_queue_lifecycle(membership->provisioned[i])
-                    ->set_profile(membership->provisioned[i], profile));
-  }
-  for (iree_host_size_t i = 0; i < borrow_count; ++i) {
-    iree_hal_amd_gpu_queue_profile_borrow_t* borrow = &borrows[i];
-    if (!profile || iree_status_is_ok(status)) {
-      status = iree_status_join(status,
-                                iree_hal_amd_gpu_queue_lifecycle(borrow->queue)
-                                    ->set_profile(borrow->queue, profile));
+    iree_hal_queue_t* queue = membership->provisioned[i];
+    // The device owns these queues. Only device failure can close one
+    // while a caller still holds the device.
+    if (iree_hal_amd_gpu_queue_lifecycle(queue)->is_closed(queue)) {
+      terminal = true;
+      break;
     }
-    iree_hal_amd_gpu_queue_slot_return(borrow->slot);
+    status = iree_status_join(status,
+                              iree_hal_amd_gpu_queue_membership_profile_queue(
+                                  membership, queue, profile));
+  }
+  for (iree_hal_amd_gpu_queue_slot_t* slot = head;
+       slot && !terminal && (!profile || iree_status_is_ok(status));
+       slot = slot->next) {
+    iree_slim_mutex_lock(&membership->slots_mutex);
+    // Only generations enrolled in this session participate in end/rollback.
+    iree_hal_queue_t* queue =
+        slot->profiled != (profile != NULL)
+            ? iree_hal_amd_gpu_queue_slot_borrow_locked(slot)
+            : NULL;
+    const bool join = ending && slot->profiled && !queue;
+    if (queue) {
+      slot->profiled = profile != NULL;
+    }
+    iree_slim_mutex_unlock(&membership->slots_mutex);
+    if (queue) {
+      status = iree_status_join(status,
+                                iree_hal_amd_gpu_queue_membership_profile_queue(
+                                    membership, queue, profile));
+      iree_hal_amd_gpu_queue_slot_return(slot);
+    } else if (join) {
+      iree_notification_await(&membership->notification,
+                              iree_hal_amd_gpu_queue_slot_profile_joined, slot,
+                              iree_infinite_timeout());
+    }
+  }
+  if (terminal || !amdf_status_is_ok(iree_hal_amd_gpu_completion_query_status(
+                      membership->completion))) {
+    // On native stop failure, issued captures stay allocated. The terminal
+    // owner joins every host writer even then. Drop all borrows before joining.
+    if (ending) {
+      iree_hal_amd_gpu_failure_await_host_join(membership->failure);
+    }
+    if (iree_status_is_ok(status)) {
+      const amdf_status_t observation =
+          iree_hal_amd_gpu_completion_query_status(membership->completion);
+      status = amdf_status_is_ok(observation)
+                   ? iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
+                                      "GPU queue closed during profiling")
+                   : IREE_HAL_AMD_STATUS_FROM_AMDF(
+                         observation, "GPU device failed during profiling");
+    }
   }
   return status;
 }
@@ -1078,6 +1204,12 @@ static iree_status_t iree_hal_amd_gpu_queue_membership_apply_profile(
 iree_status_t iree_hal_amd_gpu_queue_membership_set_profile(
     iree_hal_amd_gpu_queue_membership_t* membership,
     iree_hal_amd_gpu_profile_t* profile) {
+  if (profile) {
+    // A session that has no producers owes no joins on a failed device.
+    IREE_RETURN_IF_ERROR(IREE_HAL_AMD_STATUS_FROM_AMDF(
+        iree_hal_amd_gpu_completion_query_status(membership->completion),
+        "GPU profiling after observer failure"));
+  }
   iree_status_t status =
       iree_hal_amd_gpu_queue_membership_apply_profile(membership, profile);
   if (!iree_status_is_ok(status) && profile) {
@@ -1108,16 +1240,23 @@ iree_status_t iree_hal_amd_gpu_queue_membership_assign_frontier(
     membership->frontier.base_axis = base_axis;
     membership->frontier.count = registered_count;
     for (uint32_t i = 0; i < membership->provisioned_count; ++i) {
-      iree_hal_amd_gpu_queue_lifecycle(membership->provisioned[i])
-          ->assign_frontier(membership->provisioned[i], tracker,
-                            base_axis | ((uint64_t)i << 24));
+      iree_hal_queue_t* queue = membership->provisioned[i];
+      const iree_hal_amd_gpu_queue_lifecycle_t* lifecycle =
+          iree_hal_amd_gpu_queue_lifecycle(queue);
+      if (!lifecycle->is_closed(queue)) {
+        lifecycle->assign_frontier(queue, tracker,
+                                   base_axis | ((uint64_t)i << 24));
+      }
     }
     for (iree_hal_amd_gpu_queue_slot_t* slot = membership->slots; slot;
          slot = slot->next) {
-      if (slot->queue) {
-        iree_hal_amd_gpu_queue_lifecycle(slot->queue)
-            ->assign_frontier(slot->queue, tracker,
-                              base_axis | ((uint64_t)slot->ordinal << 24));
+      iree_slim_mutex_lock(&membership->slots_mutex);
+      iree_hal_queue_t* queue = iree_hal_amd_gpu_queue_slot_borrow_locked(slot);
+      iree_slim_mutex_unlock(&membership->slots_mutex);
+      if (queue) {
+        slot->family->lifecycle->assign_frontier(
+            queue, tracker, base_axis | ((uint64_t)slot->ordinal << 24));
+        iree_hal_amd_gpu_queue_slot_return(slot);
       }
     }
   } else {
@@ -1130,6 +1269,15 @@ iree_status_t iree_hal_amd_gpu_queue_membership_assign_frontier(
   return status;
 }
 
+// A released queue may still need to cancel waits and resume parked work.
+// Once its sources are disabled, a wake can strand a publication entry with
+// no callback left to consume it. Native stop and host joins are still owed.
+static bool iree_hal_amd_gpu_queue_slot_can_notify(
+    const iree_hal_amd_gpu_queue_slot_t* slot) {
+  return slot->state == IREE_HAL_AMD_GPU_QUEUE_SLOT_LIVE ||
+         slot->state == IREE_HAL_AMD_GPU_QUEUE_SLOT_DRAINING;
+}
+
 void iree_hal_amd_gpu_queue_membership_notify_failure(
     iree_hal_amd_gpu_queue_membership_t* membership) {
   iree_slim_mutex_lock(&membership->slots_mutex);
@@ -1137,9 +1285,17 @@ void iree_hal_amd_gpu_queue_membership_notify_failure(
   iree_slim_mutex_unlock(&membership->slots_mutex);
   for (iree_hal_amd_gpu_queue_slot_t* slot = head; slot; slot = slot->next) {
     iree_slim_mutex_lock(&membership->slots_mutex);
+    // Once native failure is latched, terminal CLOSING owns all wakes.
+    // A late shader failure must not reopen a joined publisher.
+    if (!amdf_status_is_ok(
+            iree_hal_amd_gpu_completion_query_status(membership->completion))) {
+      iree_slim_mutex_unlock(&membership->slots_mutex);
+      break;
+    }
     iree_hal_queue_t* queue =
-        slot->state == IREE_HAL_AMD_GPU_QUEUE_SLOT_LIVE ? slot->queue : NULL;
+        iree_hal_amd_gpu_queue_slot_can_notify(slot) ? slot->queue : NULL;
     if (queue) {
+      ++slot->failure_notifications;
       ++slot->borrowers;
     }
     iree_slim_mutex_unlock(&membership->slots_mutex);
@@ -1209,7 +1365,9 @@ bool iree_hal_amd_gpu_queue_membership_try_failure(
         slot->state == IREE_HAL_AMD_GPU_QUEUE_SLOT_CONSTRUCTING ||
         slot->state == IREE_HAL_AMD_GPU_QUEUE_SLOT_REMOVING ||
         slot->borrowers != 0;
-    iree_hal_queue_t* queue = pending ? NULL : slot->queue;
+    const bool already_closed = phase == IREE_HAL_AMD_GPU_FAILURE_CLOSING &&
+                                !iree_hal_amd_gpu_queue_slot_can_notify(slot);
+    iree_hal_queue_t* queue = pending || already_closed ? NULL : slot->queue;
     if (queue) {
       ++slot->borrowers;
     }
@@ -1336,24 +1494,26 @@ amdf_status_t iree_hal_amd_gpu_queue_membership_trim(
   amdf_status_t status = AMDF_STATUS_OK;
   for (uint32_t i = 0;
        i < membership->provisioned_count && amdf_status_is_ok(status); ++i) {
-    if (iree_hal_amd_gpu_queue_lifecycle(membership->provisioned[i])
-            ->trim_scratch) {
-      status = iree_hal_amd_gpu_queue_lifecycle(membership->provisioned[i])
-                   ->trim_scratch(membership->provisioned[i]);
+    iree_hal_queue_t* queue = membership->provisioned[i];
+    const iree_hal_amd_gpu_queue_lifecycle_t* lifecycle =
+        iree_hal_amd_gpu_queue_lifecycle(queue);
+    if (lifecycle->is_closed(queue)) {
+      continue;
     }
-    iree_hal_amd_gpu_queue_lifecycle(membership->provisioned[i])
-        ->trim(membership->provisioned[i]);
+    if (lifecycle->trim_scratch) {
+      status = lifecycle->trim_scratch(queue);
+    }
+    lifecycle->trim(queue);
   }
   iree_slim_mutex_lock(&membership->slots_mutex);
   iree_hal_amd_gpu_queue_slot_t* head = membership->slots;
   iree_slim_mutex_unlock(&membership->slots_mutex);
   for (iree_hal_amd_gpu_queue_slot_t* slot = head; slot; slot = slot->next) {
     iree_slim_mutex_lock(&membership->slots_mutex);
-    iree_hal_queue_t* queue =
-        slot->state == IREE_HAL_AMD_GPU_QUEUE_SLOT_LIVE ? slot->queue : NULL;
+    iree_hal_queue_t* queue = iree_hal_amd_gpu_queue_slot_borrow_locked(slot);
     const bool vacant = slot->state == IREE_HAL_AMD_GPU_QUEUE_SLOT_VACANT &&
                         slot->borrowers == 0;
-    if (queue || vacant) {
+    if (vacant) {
       ++slot->borrowers;
     }
     iree_slim_mutex_unlock(&membership->slots_mutex);

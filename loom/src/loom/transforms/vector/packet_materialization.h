@@ -24,6 +24,18 @@ typedef struct loom_vector_packet_slice_t {
   uint32_t lane_count;
 } loom_vector_packet_slice_t;
 
+// Select one packet of a regular partition, including a short last packet.
+static inline loom_vector_packet_slice_t loom_vector_packet_static_slice(
+    const loom_vector_packet_shape_t* shape, uint32_t chunk_index) {
+  const uint32_t lane_offset = chunk_index * shape->chunk_lane_count;
+  return (loom_vector_packet_slice_t){
+      .dynamic_lane_offset = LOOM_VALUE_ID_INVALID,
+      .static_lane_offset = lane_offset,
+      .lane_count =
+          iree_min(shape->lane_count - lane_offset, shape->chunk_lane_count),
+  };
+}
+
 // Select one native packet from a window starting at a dynamic origin.
 // The first packet uses the origin directly and only the last can be short.
 iree_status_t loom_vector_packet_build_dynamic_slice(
@@ -67,6 +79,26 @@ iree_status_t loom_vector_packet_preserve_memory_load_components(
     loom_vector_packetization_t* packetization,
     const loom_vector_packet_shape_t* shape, bool* out_rewritten);
 
+// Emits a scalar lane or vector packet at the selected coordinates.
+iree_status_t loom_vector_packet_read(loom_builder_t* builder,
+                                      const loom_vector_packet_memory_t* memory,
+                                      loom_memory_access_flags_t flags,
+                                      loom_type_t type,
+                                      loom_location_id_t location,
+                                      loom_value_id_t* out_value);
+
+// Emits a vector packet at the selected coordinates.
+iree_status_t loom_vector_packet_write(
+    loom_builder_t* builder, const loom_vector_packet_memory_t* memory,
+    loom_memory_access_flags_t flags, loom_value_id_t value,
+    loom_location_id_t location);
+
+// Emits a retained group in logical lane order at the selected destination.
+iree_status_t loom_vector_packet_write_group(
+    loom_target_legalization_context_t* context, const loom_op_t* store_op,
+    const loom_vector_packet_memory_t* memory, uint32_t first_lane,
+    const loom_value_id_t* packets, uint32_t packet_count);
+
 iree_status_t loom_vector_packet_staging_load(
     loom_vector_packetization_t* packetization, loom_value_id_t staging_view,
     loom_type_t vector_type, const loom_vector_packet_slice_t* slice,
@@ -76,6 +108,18 @@ iree_status_t loom_vector_packet_materialize(
     loom_vector_packetization_t* packetization, loom_value_id_t source,
     const loom_vector_packet_slice_t* slice,
     loom_vector_packetized_value_t** out_value);
+
+// Reads adjacent packets at the first use of each input. For a streamed group,
+// |slices| gives the packet coordinates and |base| is zero. For a snapshot,
+// |slices| is NULL and |base| advances through the static partition, so
+// full-width splats dominate later groups. The static operation limit bounds
+// the total number of input packets held for a multi-packet group.
+iree_status_t loom_vector_packet_capture_group(
+    loom_vector_packetization_t* packetization,
+    const loom_vector_packetized_value_t* root,
+    const loom_vector_packet_shape_t* shape, uint32_t base, uint32_t count,
+    const loom_vector_packet_slice_t* slices,
+    loom_vector_packet_value_t* results);
 
 // Computes the exact number of operations needed to materialize one dynamic
 // packet from every selected producer. Returns false when the offset facts do
@@ -99,17 +143,15 @@ bool loom_vector_packet_static_expansion_is_bounded(
     const loom_vector_packetization_t* packetization,
     const loom_vector_packet_shape_t* shape);
 
-iree_status_t loom_vector_packet_static_interleaved_store(
-    loom_vector_packetization_t* packetization,
-    const loom_vector_memory_footprint_t* store_footprint,
-    const loom_vector_packet_shape_t* shape,
-    loom_vector_memory_cache_policy_t store_cache_policy, loom_op_t* store_op);
-
+// Emits the selected static transfers. Interleaving requires that each write
+// preserves every remaining read. Otherwise the entire result precedes all
+// writes, even when the inputs require multiple capture groups.
 iree_status_t loom_vector_packet_static_store(
     loom_vector_packetization_t* packetization,
     const loom_vector_memory_footprint_t* store_footprint,
     const loom_vector_packet_shape_t* shape,
-    loom_vector_memory_cache_policy_t store_cache_policy, loom_op_t* store_op);
+    loom_vector_memory_cache_policy_t store_cache_policy, loom_op_t* store_op,
+    bool interleave);
 
 iree_status_t loom_vector_packet_build_staging_view(
     loom_vector_packetization_t* packetization, loom_type_t vector_type,
@@ -135,12 +177,6 @@ iree_status_t loom_vector_packet_stage_snapshots(
 iree_status_t loom_vector_packet_canonicalize_snapshots(
     loom_vector_packetization_t* packetization,
     const loom_vector_packet_shape_t* shape, bool dynamic_windows_only);
-
-iree_status_t loom_vector_packet_staged_store(
-    loom_vector_packetization_t* packetization,
-    const loom_vector_memory_footprint_t* store_footprint,
-    const loom_vector_packet_shape_t* shape,
-    loom_vector_memory_cache_policy_t store_cache_policy, loom_op_t* store_op);
 
 bool loom_vector_packet_has_snapshots(
     const loom_vector_packetization_t* packetization);

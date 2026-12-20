@@ -21,6 +21,7 @@
 #include "iree/testing/gtest.h"
 #include "iree/testing/status_matchers.h"
 #include "iree/tokenizer/model/bpe.h"
+#include "iree/tokenizer/model/bpe_state.h"
 #include "iree/tokenizer/model/model_test_util.h"
 
 namespace iree::tokenizer {
@@ -41,6 +42,10 @@ class BpeBacktrackTest : public ::testing::Test {
   void CreateModel(
       ScopedVocabBuilder& builder,
       iree_tokenizer_bpe_flags_t flags = IREE_TOKENIZER_BPE_FLAG_NONE) {
+    // The word cache is disabled for vocabularies with fewer than 256 IDs.
+    if (flags & IREE_TOKENIZER_BPE_FLAG_ENABLE_WORD_CACHE) {
+      builder.AddToken(255, "?");
+    }
     vocab_ = ScopedVocab(builder.Build());
     iree_tokenizer_model_t* raw_model = nullptr;
     IREE_ASSERT_OK(iree_tokenizer_bpe_model_allocate(
@@ -102,6 +107,8 @@ TEST_F(BpeBacktrackTest, SimpleMerge) {
 
   // The merge should be applied.
   TestEncode(model(), "ab", {2}, false);
+  // After two independent 'a' tokens, the third still merges with 'b'.
+  TestEncode(model(), "aaab", {0, 0, 2}, false);
 }
 
 TEST_F(BpeBacktrackTest, ChainedMerges) {
@@ -166,6 +173,7 @@ TEST_F(BpeBacktrackTest, MergeRankReverse) {
   builder.AddToken(2, "c");
   builder.AddToken(3, "ab");
   builder.AddToken(4, "bc");
+  builder.AddToken(4098, "d");
 
   builder.AddMerge(1, 2);  // b + c -> bc (rank 0)
   builder.AddMerge(0, 1);  // a + b -> ab (rank 1)
@@ -173,11 +181,40 @@ TEST_F(BpeBacktrackTest, MergeRankReverse) {
   CreateModel(builder);
 
   TestEncode(model(), "abc", {0, 4}, false);  // [a, bc]
+  // (ab, d) and (ab, c) occupy the same pair slot. Only (ab, c) must
+  // backtrack. Replace a cached acceptance with a rejection and vice versa.
+  // Neither has a direct rule. After peeling ab, d collides with c in b's
+  // partner bits, so the exact lookup must distinguish them.
+  TestEncode(model(), "abdabcabd", {3, 4098, 0, 4, 3, 4098}, false);
 }
 
 //===----------------------------------------------------------------------===//
 // Pair Validation
 //===----------------------------------------------------------------------===//
+
+TEST(BpePairCacheTest, FullIdRangeAtEachWidth) {
+  EXPECT_EQ(16u * 1024, iree_tokenizer_bpe_pair_cache_size(21));
+  EXPECT_EQ(32u * 1024, iree_tokenizer_bpe_pair_cache_size(22));
+  for (bool compact : {true, false}) {
+    const uint32_t id = compact ? (1u << 21) - 1 : INT32_MAX;
+    const uint64_t key = iree_tokenizer_bpe_pair_cache_key(id, id, compact);
+    const uint64_t empty = compact ? UINT32_MAX : UINT64_MAX;
+    EXPECT_LT(key, empty >> 1);
+    // Changing either ID's highest bit preserves the slot but changes the key.
+    EXPECT_NE(key, iree_tokenizer_bpe_pair_cache_key(id >> 1, id, compact));
+    EXPECT_NE(key, iree_tokenizer_bpe_pair_cache_key(id, id >> 1, compact));
+  }
+}
+
+TEST(BpePartnerTest, LargestIdLeavesRoomForPartners) {
+  // Two-token, 18-bit, and full int32_t ID ranges.
+  for (uint32_t id_bits : {1u, 18u, 31u}) {
+    const uint32_t max_id = (1u << id_bits) - 1;
+    const uint32_t partner = iree_tokenizer_bpe_partner_bit(max_id, id_bits);
+    EXPECT_NE(0u, partner);
+    EXPECT_EQ(0u, partner & max_id);
+  }
+}
 
 TEST_F(BpeBacktrackTest, PairValidationBlocksMerge) {
   // Test pair validation: when a merge should have fired at a boundary,
@@ -550,9 +587,90 @@ TEST_F(BpeBacktrackTest, ByteFallbackUnknown) {
   TestEncode(model(), input, {0, 1, 2}, false);  // [a, <0xFF>, <0xFE>]
 }
 
+static void AddByteFallback(ScopedVocabBuilder& builder) {
+  for (unsigned byte = 0; byte < 256; ++byte) {
+    char spelling[7];
+    iree_snprintf(spelling, sizeof(spelling), "<0x%02X>", byte);
+    builder.AddToken(static_cast<int32_t>(byte), spelling);
+  }
+}
+
+TEST_F(BpeBacktrackTest, IsolatedByteFallbackNeedsNoSymbolHeap) {
+  ScopedVocabBuilder builder;
+  AddByteFallback(builder);
+  builder.AddToken(256, "a");
+  builder.AddToken(257, "aa");
+  builder.AddToken(258, "\xA9");
+  builder.AddMerge(256, 256);
+  CreateModel(builder);
+
+  // The explicit priority queue would exceed the caller's fixed storage.
+  // Interrupt between the two bytes of the missing character.
+  testing::ScopedModelState state(model(), iree_allocator_null());
+  const std::string input = "é" + std::string(512, 'a');
+  iree_tokenizer_segment_t segment = {0, input.size()};
+  int32_t id;
+  iree_tokenizer_offset_t offset;
+  auto output = iree_tokenizer_make_token_output(&id, &offset, nullptr, 1);
+  size_t consumed = 0, written = 0;
+  IREE_ASSERT_OK(iree_tokenizer_model_state_encode(
+      state.get(), iree_make_const_byte_span(input.data(), input.size()),
+      iree_tokenizer_make_segment_list(&segment, 1), output, &consumed,
+      &written));
+  EXPECT_EQ(consumed, 0u);
+  ASSERT_EQ(written, 1u);
+  EXPECT_EQ(id, 0xC3);
+  EXPECT_EQ(offset.start, 0u);
+  EXPECT_EQ(offset.end, 1u);
+  for (size_t i = 1; i < input.size(); i = offset.end) {
+    IREE_ASSERT_OK(
+        iree_tokenizer_model_state_finalize(state.get(), output, &written));
+    ASSERT_EQ(written, 1u);
+    EXPECT_EQ(id, i == 1 ? 0xA9 : 257);
+    EXPECT_EQ(offset.start, i);
+    ASSERT_EQ(offset.end, i == 1 ? 2 : i + 2);
+  }
+  EXPECT_FALSE(iree_tokenizer_model_state_has_pending(state.get()));
+
+  // A 2048-byte window with two six-byte spellings of lookahead could
+  // cut between the fallback IDs of é. Reinterpreting its second byte
+  // in isolation would produce the literal ID 258 instead of 0xA9.
+  std::string word(2049, '?');
+  word.replace(2035, 2, "é");
+  const auto* bytes = reinterpret_cast<const uint8_t*>(word.data());
+  TestEncode(model(), word, std::vector<int32_t>(bytes, bytes + word.size()),
+             false);
+}
+
+TEST_F(BpeBacktrackTest, ByteFallbackCanParticipateInMerges) {
+  ScopedVocabBuilder builder;
+  AddByteFallback(builder);
+  builder.AddToken(256, "<0xC3><0xA9>");
+  builder.AddMerge(0xC3, 0xA9);
+  CreateModel(builder);
+  TestEncode(model(), "é", {256}, false);
+}
+
+TEST_F(BpeBacktrackTest, UnknownSubstitutionCanJoinLiteralNeighbors) {
+  ScopedVocabBuilder builder;
+  builder.AddToken(0, "[unk]");
+  builder.AddToken(1, "a");
+  builder.AddToken(2, "b");
+  builder.AddToken(3, "[unk]a");
+  builder.AddToken(4, "[unk]ab");
+  builder.SetSpecialToken(IREE_TOKENIZER_SPECIAL_TOKEN_UNK, 0);
+  builder.AddMerge(0, 1);
+  builder.AddMerge(3, 2);
+  CreateModel(builder);
+
+  // There is no literal path to "[unk]ab" and no merge of "a" with "b".
+  // Nevertheless, the substitution for "x" brings all three together.
+  EXPECT_EQ(iree_tokenizer_model_find_split(model(), IREE_SV("xab"), false),
+            0u);
+  TestEncode(model(), "xab", {4}, false);
+}
+
 TEST_F(BpeBacktrackTest, DeepMergeChain) {
-  // Test that deep merge chains don't overflow the validation stack.
-  // The validation stack has capacity 64, so this tests within bounds.
   ScopedVocabBuilder builder;
 
   // Add single-char tokens for each letter.
@@ -809,31 +927,19 @@ TEST_F(BpeBacktrackTest, ByteLevelSuffixBlocking) {
 }
 
 TEST_F(BpeBacktrackTest, ByteLevelHighBytes) {
-  // Test high bytes (0x80-0xFF) which map to U+0100-0x017F range.
-  // Byte 0x80 → U+0100 (Ā), 0x81 → U+0101 (ā), etc.
+  // Shifted C1 and soft hyphen bytes meet an identity-mapped Latin-1 byte.
+  // All three spellings occupy two UTF-8 bytes. The lower-ranked right pair
+  // forces the encoder to shorten the matched left pair by one raw byte.
   ScopedVocabBuilder builder;
-
-  // Add tokens for some high-byte mappings
-  // Note: 0x80 maps to codepoint 0x80 + 0x80 = 0x100 (Ā)
-  // But actually the ByteLevel mapping is different - let me check...
-  // From the code: bytes 0x80-0xFF map to codepoints that produce 2-byte UTF-8.
-  // The exact mapping is in byte_level_tables.h
-
-  // For simplicity, let's just verify that high bytes don't crash.
-  builder.AddToken(0, "a");
-
+  builder.AddToken(0, "Ģ");  // 0x80
+  builder.AddToken(1, "Ń");  // 0xAD
+  builder.AddToken(2, "ÿ");  // 0xFF
+  builder.AddToken(3, "Ńÿ");
+  builder.AddToken(4, "ĢŃ");
+  builder.AddMerge(1, 2);
+  builder.AddMerge(0, 1);
   CreateModel(builder, IREE_TOKENIZER_BPE_FLAG_BYTE_LEVEL_INPUT);
-
-  // Input with high byte (0x80) - should fall back to byte token
-  std::string input;
-  input += 'a';
-  input += static_cast<char>(0x80);
-  input += 'a';
-
-  // The 0x80 byte should trigger byte fallback (no matching token)
-  // This tests that ByteLevel mode handles unknown high bytes gracefully.
-  auto tokens = EncodeAndFinalize(model(), input, false);
-  EXPECT_GE(tokens.size(), 2u);  // At least 'a' and 'a', plus byte fallback
+  TestEncode(model(), "\x80\xAD\xFF", {0, 3}, false);
 }
 
 //===----------------------------------------------------------------------===//

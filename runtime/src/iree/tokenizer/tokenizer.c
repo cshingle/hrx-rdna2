@@ -41,13 +41,12 @@
 //===----------------------------------------------------------------------===//
 
 // Completion advances only after the preceding producer can emit no more.
-// MATCH drains normalized token matching before the segmenter receives EOF.
+// MATCH resolves the last normalized tokens and closes their ordinary spans.
 typedef uint8_t iree_tokenizer_encode_phase_t;
 enum iree_tokenizer_encode_phase_e {
   IREE_TOKENIZER_ENCODE_PHASE_PROCESS = 0,
   IREE_TOKENIZER_ENCODE_PHASE_NORMALIZE,
   IREE_TOKENIZER_ENCODE_PHASE_MATCH,
-  IREE_TOKENIZER_ENCODE_PHASE_SEGMENT,
   IREE_TOKENIZER_ENCODE_PHASE_MODEL,
   IREE_TOKENIZER_ENCODE_PHASE_SUFFIX,
   IREE_TOKENIZER_ENCODE_PHASE_DONE,
@@ -67,15 +66,19 @@ struct iree_tokenizer_encode_state_t {
   // Caller-supplied allocator for transform and model overflow storage.
   iree_allocator_t workspace_allocator;
 
-  // Active transform ring, borrowing caller storage until overflow growth.
+  // Contiguous transformed text, initially in caller storage.
   iree_byte_span_t transform_buffer;
-  // Owned replacement for an exhausted caller ring, retained across resets.
+  // Owned replacement for exhausted caller storage, retained across resets.
   uint8_t* transform_overflow;
-  // Normalized text awaiting piece normalization, or NULL for a shared ring.
+  // Pending piece normalization, or NULL when stages share transform_buffer.
   iree_tokenizer_piece_state_t* piece;
 
   // Flags from initialization.
   iree_tokenizer_encode_flags_t flags;
+  // The queued batch is a single borrowed prefix of an open segment.
+  bool partial_segment;
+  // Matching the pending raw spelling again cannot select another entry.
+  bool pending_raw_repeatable;
 
   // Unresolved raw bytes already consumed from the caller. The view always
   // borrows an immutable token spelling, including any suffix left over
@@ -84,27 +87,19 @@ struct iree_tokenizer_encode_state_t {
 
   // First logical normalized position not ruled out as an added-token start.
   // Retained while segmentation borrows the already searched prefix. Appending
-  // normalized bytes, ring wrap, and ring growth preserve earlier rejections.
+  // normalized bytes and relocating storage preserve earlier rejections.
   iree_host_size_t post_norm_scan_position;
 
-  // Ring buffer position tracking. All positions are logical (cumulative).
-  // Physical buffer index = logical_position & capacity_mask.
-  // Invariants:
-  //   read_position <= segmenter_view_start <= write_position
-  //   write_position - read_position <= (capacity_mask + 1)
-  //
-  // Buffer capacity - 1, for fast & instead of %. Must be power of two minus 1.
-  iree_host_size_t capacity_mask;
-  // Oldest byte still needed. Bytes before this position can be overwritten.
-  iree_host_size_t read_position;
-  // Where the next bytes for the segmenter are written.
+  // Logical byte position of transform_buffer.data[0]. Subtract this origin
+  // to address transformed text, including segments queued for the model.
+  iree_host_size_t buffer_offset;
+  // Logical end of the transformed bytes.
   iree_host_size_t write_position;
-  // Start of segmenter's view. The segmenter sees [segmenter_view_start,
-  // write_position). Used for view management and reclaim tracking. Advances
-  // when segmenter consumes bytes or when post-norm special tokens skip bytes.
+  // First byte still needed by the segmenter. Earlier bytes can be reclaimed
+  // once the model consumes all queued segments.
   iree_host_size_t segmenter_view_start;
-  // Contiguous ring view borrowed while finalizing a span. Writers and ring
-  // growth resume after the last batch. NULL data means no span is draining.
+  // View held at a fixed address through every batch of span finalization.
+  // NULL data means no span is draining.
   iree_string_view_t finalizing_span;
 
   // Number of segments queued for the model.
@@ -123,19 +118,34 @@ struct iree_tokenizer_encode_state_t {
   // no-ops (either ADD_SPECIAL_TOKENS not set or template has no tokens).
   iree_tokenizer_postprocessor_encode_state_t postprocessor;
 
+  // Optional notification after the preceding text has drained.
+  iree_tokenizer_raw_token_callback_fn_t raw_token_callback;
+  // Borrowed by the callback until reset or deinitialization.
+  void* raw_token_user_data;
+  // End of the offered input during a feed, or of accepted input between feeds.
+  uint64_t input_end;
+  // Output position at the start of the current feed or finalize call.
+  uint64_t output_begin;
+  // Original position of the pending spelling, before its bytes are consumed.
+  uint64_t pending_byte_offset;
+
   // Deferred pre-normalization special token emission.
   //
-  // When a special token is matched but the pipeline still has content (ring
-  // buffer or pending segments), we defer emission until that content is
+  // When a special token is matched but the pipeline still has content
+  // (transformed bytes or pending segments), we defer emission until it is
   // tokenized. This ensures correct output ordering: "hello<|endoftext|>world"
   // produces [hello_tokens..., <|endoftext|>, world_tokens...], not
   // [<|endoftext|>, hello_tokens..., world_tokens...].
   //
-  // -1 means no pending token. When >= 0, emit after pipeline flushes.
-  iree_tokenizer_token_id_t pending_special_token;
+  // Index in the raw added-token table, or UINT32_MAX when none is pending.
+  uint32_t pending_raw_index;
 
   // A raw added token opened the input before a conditional Prepend.
   bool first_consumed_by_special_token;
+
+  // The segmenter has seen text since its last completed span. Even after
+  // consuming every byte it can retain context such as a regex anchor.
+  bool segmenter_open;
 
   // Byte length of a viable spelling prefix in the normalized input.
   // Segmentation cannot advance until that prefix grows or the span ends.
@@ -148,77 +158,63 @@ struct iree_tokenizer_encode_state_t {
 };
 
 //===----------------------------------------------------------------------===//
-// Ring Buffer Helpers
+// Transform Buffer
 //===----------------------------------------------------------------------===//
 
-// Returns the number of bytes currently in the ring buffer.
-// This is the distance between read and write positions.
-static inline iree_host_size_t iree_tokenizer_ring_used(
+static inline iree_string_view_t iree_tokenizer_segmenter_input(
     const iree_tokenizer_encode_state_t* state) {
-  return state->write_position - state->read_position;
+  return iree_make_string_view(
+      (const char*)state->transform_buffer.data +
+          (state->segmenter_view_start - state->buffer_offset),
+      state->write_position - state->segmenter_view_start);
 }
 
-// Normalization writes directly into the segmenter's ring unless an ordinary
-// piece must first be rewritten. The write may extend into the mirror.
-static inline iree_mutable_string_view_t iree_tokenizer_ring_output(
+// Reserve space before queuing segments. At this point the live suffix
+// starts in the first half and may grow to half the allocation in place.
+static inline iree_mutable_string_view_t iree_tokenizer_transform_output(
     iree_tokenizer_encode_state_t* state) {
   return iree_make_mutable_string_view(
       (char*)state->transform_buffer.data +
-          (state->write_position & state->capacity_mask),
-      state->capacity_mask + 1 - iree_tokenizer_ring_used(state));
+          (state->write_position - state->buffer_offset),
+      state->transform_buffer.data_length / 2 -
+          (state->write_position - state->segmenter_view_start));
 }
 
+// Without piece rewriting the normalizer writes directly into segmenter input.
 static inline iree_mutable_string_view_t iree_tokenizer_normalizer_output(
     iree_tokenizer_encode_state_t* state) {
   return state->piece ? iree_tokenizer_piece_state_output(state->piece)
-                      : iree_tokenizer_ring_output(state);
+                      : iree_tokenizer_transform_output(state);
 }
 
-// Cold overflow path. Logical positions and segmenter-relative offsets do not
-// change; only the mapping into physical ring storage changes. The pump drains
-// any finalized span before returning to the producers that can require growth.
-static iree_status_t iree_tokenizer_ring_grow(
+// Relocate only after the model and span finalizer release their views.
+// In-place compaction copies from the second half to the first, so the ranges
+// are disjoint. Both compaction and growth preserve all logical positions.
+static inline void iree_tokenizer_transform_relocate(
+    iree_tokenizer_encode_state_t* state, iree_byte_span_t storage) {
+  iree_string_view_t input = iree_tokenizer_segmenter_input(state);
+  memcpy(storage.data, input.data, input.size);
+  state->transform_buffer = storage;
+  state->buffer_offset = state->segmenter_view_start;
+}
+
+// Grow only when no stage can release another prefix.
+static iree_status_t iree_tokenizer_transform_grow(
     iree_tokenizer_encode_state_t* state) {
-  iree_host_size_t old_capacity = state->capacity_mask + 1;
   iree_host_size_t allocation_size = 0;
-  if (!iree_host_size_checked_mul(old_capacity, 4, &allocation_size)) {
+  if (!iree_host_size_checked_mul(state->transform_buffer.data_length, 2,
+                                  &allocation_size)) {
     return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
-                            "tokenizer transform ring size overflow");
+                            "tokenizer transform buffer size overflow");
   }
-  iree_host_size_t new_capacity = allocation_size / 2;
   uint8_t* storage = NULL;
-  IREE_RETURN_IF_ERROR(iree_allocator_malloc(
+  IREE_RETURN_IF_ERROR(iree_allocator_malloc_uninitialized(
       state->workspace_allocator, allocation_size, (void**)&storage));
-  iree_host_size_t position = state->read_position;
-  while (position < state->write_position) {
-    iree_host_size_t old_offset = position & state->capacity_mask;
-    iree_host_size_t new_offset = position & (new_capacity - 1);
-    iree_host_size_t length = iree_min(
-        state->write_position - position,
-        iree_min(old_capacity - old_offset, new_capacity - new_offset));
-    memcpy(storage + new_offset, state->transform_buffer.data + old_offset,
-           length);
-    position += length;
-  }
+  iree_tokenizer_transform_relocate(
+      state, iree_make_byte_span(storage, allocation_size));
   iree_allocator_free(state->workspace_allocator, state->transform_overflow);
   state->transform_overflow = storage;
-  state->transform_buffer = iree_make_byte_span(storage, allocation_size);
-  state->capacity_mask = new_capacity - 1;
   return iree_ok_status();
-}
-
-// Commit a contiguous write, copying the wrapped suffix from the mirror.
-static inline void iree_tokenizer_ring_commit(
-    iree_tokenizer_encode_state_t* state, iree_host_size_t bytes_written) {
-  iree_host_size_t physical_write_start =
-      state->write_position & state->capacity_mask;
-  state->write_position += bytes_written;
-  iree_host_size_t capacity = state->capacity_mask + 1;
-  if (physical_write_start + bytes_written > capacity) {
-    iree_host_size_t overflow = physical_write_start + bytes_written - capacity;
-    memcpy(state->transform_buffer.data,
-           state->transform_buffer.data + capacity, overflow);
-  }
 }
 
 static inline void iree_tokenizer_normalizer_commit(
@@ -226,25 +222,8 @@ static inline void iree_tokenizer_normalizer_commit(
   if (state->piece) {
     state->piece->end += (uint16_t)bytes_written;
   } else {
-    iree_tokenizer_ring_commit(state, bytes_written);
+    state->write_position += bytes_written;
   }
-}
-
-// Returns a contiguous view of [start, end) in logical ring coordinates.
-// The mirrored bytes remain valid until the next write to their source region.
-static iree_string_view_t iree_tokenizer_ring_get_view(
-    iree_tokenizer_encode_state_t* state, iree_host_size_t start,
-    iree_host_size_t end) {
-  iree_host_size_t length = end - start;
-  iree_host_size_t capacity = state->capacity_mask + 1;
-  iree_host_size_t physical_start = start & state->capacity_mask;
-  if (physical_start + length > capacity) {
-    iree_host_size_t wrap_length = physical_start + length - capacity;
-    memcpy(state->transform_buffer.data + capacity,
-           state->transform_buffer.data, wrap_length);
-  }
-  return iree_make_string_view(
-      (const char*)state->transform_buffer.data + physical_start, length);
 }
 
 //===----------------------------------------------------------------------===//
@@ -529,15 +508,8 @@ iree_string_view_t iree_tokenizer_model_type_name(
 }
 
 //===----------------------------------------------------------------------===//
-// Batch Encode/Decode
+// Complete Input Encode
 //===----------------------------------------------------------------------===//
-
-// Complete-input callers can diagnose a stall as an exhausted output span or
-// incomplete final input. Incremental callers may supply more of either.
-static iree_status_t iree_tokenizer_encode_state_feed_internal(
-    iree_tokenizer_encode_state_t* state, iree_string_view_t chunk,
-    iree_tokenizer_token_output_t output, bool is_final_input,
-    iree_host_size_t* out_bytes_consumed, iree_host_size_t* out_token_count);
 
 iree_status_t iree_tokenizer_encode(const iree_tokenizer_t* tokenizer,
                                     iree_string_view_t text,
@@ -556,9 +528,8 @@ iree_status_t iree_tokenizer_encode(const iree_tokenizer_t* tokenizer,
   iree_status_t status =
       iree_tokenizer_encode_state_calculate_size(tokenizer, &state_size);
 
-  // The whole input size is known here. An initial ring proportional to that
-  // size avoids repeated growth for pre-tokenizers with infrequent splits
-  // (e.g., DeepSeek-V3's Sequence on English text). The streaming size
+  // The whole input size is known here. Proportional initial storage avoids
+  // repeated growth for long indivisible segments. The streaming size
   // recommendation caps the initial allocation at 16 KiB by default.
   // In either case, normalization can expand a segment beyond the estimate.
   iree_host_size_t transform_size =
@@ -573,80 +544,33 @@ iree_status_t iree_tokenizer_encode(const iree_tokenizer_t* tokenizer,
 
   uint8_t* buffer = NULL;
   if (iree_status_is_ok(status)) {
-    status = iree_allocator_malloc(allocator, total_size, (void**)&buffer);
+    status = iree_allocator_malloc_uninitialized(allocator, total_size,
+                                                 (void**)&buffer);
   }
 
-  // Initialize and run pipeline. AT_INPUT_START is always set for fresh
-  // encodes. TRACK_OFFSETS is inferred from the output having an offsets
-  // buffer.
-  iree_tokenizer_encode_state_t* state = NULL;
+  // Share complete-input handling with batch and pair encodes. Only a
+  // successful one-shot encode publishes its count.
   if (iree_status_is_ok(status)) {
-    iree_tokenizer_encode_flags_t effective_flags =
-        flags | IREE_TOKENIZER_ENCODE_FLAG_AT_INPUT_START;
-    if (output.token_offsets) {
-      effective_flags |= IREE_TOKENIZER_ENCODE_FLAG_TRACK_OFFSETS;
-    }
-    status = iree_tokenizer_encode_state_initialize(
-        tokenizer, iree_make_byte_span(buffer, state_size),
+    iree_tokenizer_encode_batch_item_t item = {
+        .text = text,
+        .output = output,
+    };
+    status = iree_tokenizer_encode_batch(
+        tokenizer, &item, 1, flags, iree_make_byte_span(buffer, state_size),
         iree_make_byte_span(buffer + transform_offset, transform_size),
-        iree_tokenizer_offset_run_list_empty(), effective_flags, allocator,
-        &state);
-  }
-
-  // Feed all input, collecting tokens.
-  iree_host_size_t total_tokens = 0;
-  while (iree_status_is_ok(status) && text.size > 0) {
-    iree_host_size_t bytes_consumed = 0;
-    iree_host_size_t tokens_written = 0;
-    iree_tokenizer_token_output_t sub_output = {
-        .capacity = output.capacity - total_tokens,
-        .token_ids = &output.token_ids[total_tokens],
-        .token_offsets =
-            output.token_offsets ? &output.token_offsets[total_tokens] : NULL,
-        .type_ids = output.type_ids ? &output.type_ids[total_tokens] : NULL,
-    };
-    status = iree_tokenizer_encode_state_feed_internal(
-        state, text, sub_output, /*is_final_input=*/true, &bytes_consumed,
-        &tokens_written);
-    total_tokens += tokens_written;
-    text.data += bytes_consumed;
-    text.size -= bytes_consumed;
-  }
-
-  // Finalize to flush remaining tokens.
-  if (iree_status_is_ok(status)) {
-    iree_host_size_t final_tokens = 0;
-    iree_tokenizer_token_output_t final_output = {
-        .capacity = output.capacity - total_tokens,
-        .token_ids = &output.token_ids[total_tokens],
-        .token_offsets =
-            output.token_offsets ? &output.token_offsets[total_tokens] : NULL,
-        .type_ids = output.type_ids ? &output.type_ids[total_tokens] : NULL,
-    };
-    status = iree_tokenizer_encode_state_finalize(state, final_output,
-                                                  &final_tokens);
-    total_tokens += final_tokens;
-    if (iree_status_is_ok(status) &&
-        iree_tokenizer_encode_state_has_pending(state)) {
-      status = iree_make_status(
-          IREE_STATUS_RESOURCE_EXHAUSTED,
-          "encode output capacity exhausted during finalization");
+        iree_tokenizer_offset_run_list_empty(), allocator);
+    if (iree_status_is_ok(status)) {
+      *out_token_count = item.out_token_count;
     }
   }
 
-  if (iree_status_is_ok(status)) {
-    *out_token_count = total_tokens;
-  }
-
-  // Cleanup.
-  iree_tokenizer_encode_state_deinitialize(state);
   iree_allocator_free(allocator, buffer);
   IREE_TRACE_ZONE_END(z0);
   return status;
 }
 
 //===----------------------------------------------------------------------===//
-// Multi-Item Batch Encode/Decode
+// Multi-Item Batch Encode
 //===----------------------------------------------------------------------===//
 
 typedef uint32_t iree_tokenizer_encode_state_reset_flags_t;
@@ -687,16 +611,18 @@ static iree_status_t iree_tokenizer_encode_state_reset_internal(
   iree_tokenizer_segmenter_state_deinitialize(state->segmenter_state);
   iree_tokenizer_normalizer_state_deinitialize(state->normalizer_state);
 
-  // Reset ring buffer positions.
+  // Start a new coordinate space in the retained transform buffer.
   state->flags = flags;
-  state->read_position = 0;
+  state->buffer_offset = 0;
   state->write_position = 0;
   state->segmenter_view_start = 0;
+  state->segmenter_open = false;
   state->finalizing_span = iree_string_view_empty();
   state->post_norm_scan_position = 0;
   state->post_norm_prefix_length = 0;
   state->segment_count = 0;
   state->segments_consumed = 0;
+  state->partial_segment = false;
 
   // Re-initialize pipeline stage states (storage layout unchanged).
   if (state->piece) {
@@ -715,6 +641,7 @@ static iree_status_t iree_tokenizer_encode_state_reset_internal(
   }
 
   state->raw_prefix = iree_string_view_empty();
+  state->raw_token_callback = NULL;
 
   if (!iree_all_bits_set(
           reset_flags,
@@ -729,7 +656,7 @@ static iree_status_t iree_tokenizer_encode_state_reset_internal(
     }
   }
 
-  state->pending_special_token = -1;
+  state->pending_raw_index = UINT32_MAX;
   state->first_consumed_by_special_token = false;
   state->phase = IREE_TOKENIZER_ENCODE_PHASE_PROCESS;
   return iree_ok_status();
@@ -739,7 +666,7 @@ static iree_tokenizer_token_output_t iree_tokenizer_sub_token_output(
     iree_tokenizer_token_output_t output, iree_host_size_t token_offset) {
   iree_tokenizer_token_output_t sub_output = {
       .capacity = output.capacity - token_offset,
-      .token_ids = output.token_ids ? &output.token_ids[token_offset] : NULL,
+      .token_ids = &output.token_ids[token_offset],
       .token_offsets =
           output.token_offsets ? &output.token_offsets[token_offset] : NULL,
       .type_ids = output.type_ids ? &output.type_ids[token_offset] : NULL,
@@ -747,51 +674,62 @@ static iree_tokenizer_token_output_t iree_tokenizer_sub_token_output(
   return sub_output;
 }
 
-static iree_status_t iree_tokenizer_encode_batch_feed_sequence(
+// Drain a complete sequence. Every stage through the model can discard text,
+// so even queued segments can fit a full destination. Offer one private slot
+// after the last caller slot and report overflow only if an ID reaches it.
+static iree_status_t iree_tokenizer_encode_sequence(
     iree_tokenizer_encode_state_t* state, iree_string_view_t text,
     iree_tokenizer_token_output_t output,
     iree_tokenizer_encode_state_finalize_flags_t finalize_flags,
     iree_host_size_t* total_tokens) {
-  while (text.size > 0) {
-    if (*total_tokens >= output.capacity) {
-      return iree_make_status(
-          IREE_STATUS_RESOURCE_EXHAUSTED,
-          "batch encode: output buffer full before input was consumed "
-          "(wrote %" PRIhsz " of %" PRIhsz " capacity)",
-          *total_tokens, output.capacity);
-    }
-    iree_host_size_t bytes_consumed = 0;
-    iree_host_size_t tokens_written = 0;
+  iree_status_t status = iree_ok_status();
+  while (iree_status_is_ok(status) &&
+         state->phase != IREE_TOKENIZER_ENCODE_PHASE_DONE) {
+    iree_tokenizer_token_id_t overflow_id;
+    const bool full = *total_tokens == output.capacity;
     iree_tokenizer_token_output_t sub_output =
-        iree_tokenizer_sub_token_output(output, *total_tokens);
-    iree_status_t status = iree_tokenizer_encode_state_feed_internal(
-        state, text, sub_output, /*is_final_input=*/true, &bytes_consumed,
-        &tokens_written);
-    *total_tokens += tokens_written;
-    if (!iree_status_is_ok(status)) {
-      return status;
+        full ? iree_tokenizer_make_token_output(&overflow_id, NULL, NULL, 1)
+             : iree_tokenizer_sub_token_output(output, *total_tokens);
+    iree_host_size_t consumed = 0;
+    iree_host_size_t written = 0;
+    if (text.size) {
+      status = iree_tokenizer_encode_state_feed(state, text, sub_output,
+                                                &consumed, &written);
+      text = iree_string_view_remove_prefix(text, consumed);
+    } else {
+      status = iree_tokenizer_encode_state_finalize_internal(
+          state, sub_output, finalize_flags, &written);
     }
-    text.data += bytes_consumed;
-    text.size -= bytes_consumed;
-  }
 
-  if (*total_tokens > output.capacity) {
-    return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
-                            "batch encode: output count exceeded capacity "
-                            "(wrote %" PRIhsz " of %" PRIhsz " capacity)",
-                            *total_tokens, output.capacity);
-  }
-  iree_host_size_t final_tokens = 0;
-  iree_tokenizer_token_output_t final_output =
-      iree_tokenizer_sub_token_output(output, *total_tokens);
-  iree_status_t status = iree_tokenizer_encode_state_finalize_internal(
-      state, final_output, finalize_flags, &final_tokens);
-  *total_tokens += final_tokens;
-  if (iree_status_is_ok(status) &&
-      state->phase != IREE_TOKENIZER_ENCODE_PHASE_DONE) {
-    status = iree_make_status(
-        IREE_STATUS_RESOURCE_EXHAUSTED,
-        "batch encode output capacity exhausted during finalization");
+    if (!full) {
+      *total_tokens += written;
+    }
+    if (!iree_status_is_ok(status)) {
+      break;
+    }
+    if (full && written) {
+      status = iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
+                                "encode output exceeds capacity of %" PRIhsz
+                                " tokens",
+                                output.capacity);
+    } else if (!consumed && !written &&
+               state->phase != IREE_TOKENIZER_ENCODE_PHASE_DONE) {
+      // The entire remaining input was available with room for an ID.
+      if (text.size && iree_unicode_utf8_incomplete_tail_length(
+                           text.data, text.size) == text.size) {
+        status =
+            iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                             "encode input ends with incomplete UTF-8 sequence "
+                             "(%" PRIhsz " trailing bytes)",
+                             text.size);
+      } else {
+        status = iree_make_status(
+            IREE_STATUS_INTERNAL,
+            "encoder stalled with %" PRIhsz " bytes buffered and %" PRIhsz
+            " input bytes remaining",
+            state->write_position - state->segmenter_view_start, text.size);
+      }
+    }
   }
   return status;
 }
@@ -878,8 +816,8 @@ iree_status_t iree_tokenizer_encode_batch(
       iree_tokenizer_encode_state_finalize_flags_t finalize_flags =
           has_text_pair ? IREE_TOKENIZER_ENCODE_STATE_FINALIZE_FLAG_OMIT_SUFFIX
                         : IREE_TOKENIZER_ENCODE_STATE_FINALIZE_FLAG_NONE;
-      status = iree_tokenizer_encode_batch_feed_sequence(
-          state, item->text, item->output, finalize_flags, &total_tokens);
+      status = iree_tokenizer_encode_sequence(state, item->text, item->output,
+                                              finalize_flags, &total_tokens);
     }
 
     // Pair encoding: emit infix tokens, reset pipeline for sequence B, then
@@ -910,7 +848,7 @@ iree_status_t iree_tokenizer_encode_batch(
           state, effective_flags,
           IREE_TOKENIZER_ENCODE_STATE_RESET_FLAG_PRESERVE_POSTPROCESSOR);
       if (iree_status_is_ok(status)) {
-        status = iree_tokenizer_encode_batch_feed_sequence(
+        status = iree_tokenizer_encode_sequence(
             state, item->text_pair, item->output,
             IREE_TOKENIZER_ENCODE_STATE_FINALIZE_FLAG_NONE, &total_tokens);
       }
@@ -968,6 +906,18 @@ iree_status_t iree_tokenizer_encode_state_calculate_size(
                                             NULL, NULL);
 }
 
+iree_host_size_t iree_tokenizer_raw_token_size_hint(
+    const iree_tokenizer_t* tokenizer, iree_tokenizer_encode_flags_t flags) {
+  if (iree_any_bit_set(flags,
+                       IREE_TOKENIZER_ENCODE_FLAG_NO_SPECIAL_TOKEN_MATCHING) ||
+      iree_tokenizer_special_tokens_is_empty(&tokenizer->special_tokens) ||
+      tokenizer->special_tokens.combined_flags ||
+      tokenizer->special_tokens_post_norm.combined_flags) {
+    return 0;
+  }
+  return tokenizer->special_tokens.min_length;
+}
+
 iree_status_t iree_tokenizer_encode_state_initialize(
     const iree_tokenizer_t* tokenizer, iree_byte_span_t state_storage,
     iree_byte_span_t transform_buffer,
@@ -991,15 +941,7 @@ iree_status_t iree_tokenizer_encode_state_initialize(
   IREE_RETURN_AND_END_ZONE_IF_ERROR(
       z0, iree_tokenizer_validate_state_storage(state_storage, total_size));
 
-  // Validate transform buffer allocation for double-buffer mode.
-  // Allocation must be a power of two. Logical capacity is half the allocation:
-  // first half is the working buffer, second half is the mirror region for
-  // contiguous wrap-spanning access (see
-  // iree_tokenizer_ring_get_view).
-  //
-  // Minimum allocation is 2 * IREE_UNICODE_UTF8_MAX_BYTE_LENGTH = 8 bytes,
-  // ensuring the logical capacity can hold at least one complete UTF-8
-  // codepoint. In practice, 8KB-16KB is recommended for streaming.
+  // The live half of the transform buffer must fit a complete UTF-8 scalar.
   iree_host_size_t allocation = transform_buffer.data_length;
   iree_host_size_t min_allocation = 2 * IREE_UNICODE_UTF8_MAX_BYTE_LENGTH;
   if (!transform_buffer.data || allocation < min_allocation ||
@@ -1025,7 +967,6 @@ iree_status_t iree_tokenizer_encode_state_initialize(
                                           state->piece);
   }
   state->flags = flags;
-  state->capacity_mask = allocation / 2 - 1;
 
   iree_status_t status = iree_ok_status();
   if (tokenizer->normalizer) {
@@ -1051,7 +992,7 @@ iree_status_t iree_tokenizer_encode_state_initialize(
           &state->postprocessor);
     }
 
-    state->pending_special_token = -1;
+    state->pending_raw_index = UINT32_MAX;
     state->first_consumed_by_special_token = false;
     state->phase = IREE_TOKENIZER_ENCODE_PHASE_PROCESS;
 
@@ -1087,12 +1028,20 @@ iree_status_t iree_tokenizer_encode_state_reset(
       state, flags, IREE_TOKENIZER_ENCODE_STATE_RESET_FLAG_NONE);
 }
 
-// Returns true if the encode pipeline has content that must be emitted before
-// a special token: ring buffer data, pending segments, or normalizer-buffered
-// data (e.g., NFC combining sequences).
+void iree_tokenizer_encode_state_observe_raw_tokens(
+    iree_tokenizer_encode_state_t* state,
+    iree_tokenizer_raw_token_callback_fn_t callback, void* user_data) {
+  state->raw_token_callback = callback;
+  state->raw_token_user_data = user_data;
+  state->input_end = 0;
+  state->output_begin = 0;
+}
+
+// Returns true while the preceding span still needs to drain or close.
 static inline bool iree_tokenizer_encode_state_pipeline_has_content(
     const iree_tokenizer_encode_state_t* state) {
-  if (state->write_position > state->read_position ||
+  if (state->segmenter_open ||
+      state->write_position > state->segmenter_view_start ||
       (state->piece && state->piece->end)) {
     return true;
   }
@@ -1119,7 +1068,7 @@ bool iree_tokenizer_encode_state_has_pending(
 
   // Check if any stage has pending data (ordered by pipeline position).
   // Deferred special token waiting for pipeline to flush.
-  if (state->pending_special_token >= 0) {
+  if (state->pending_raw_index != UINT32_MAX) {
     return true;
   }
   if (state->raw_prefix.size > 0) {
@@ -1211,6 +1160,43 @@ typedef enum iree_tokenizer_post_norm_match_result_e {
   IREE_TOKENIZER_POST_NORM_BOUNDARY,
 } iree_tokenizer_post_norm_match_result_t;
 
+// Emit the accepted token and any identical copies in |suffix| that fit.
+// Only an unconditional leaf can supply a nonempty suffix. After verifying
+// one copy in it, comparing a block with itself shifted by one spelling
+// proves that every byte continues the same period.
+static iree_host_size_t iree_tokenizer_emit_added_tokens(
+    iree_tokenizer_encode_state_t* state, iree_tokenizer_token_id_t id,
+    iree_string_view_t spelling, iree_string_view_t suffix,
+    iree_tokenizer_token_output_t output, iree_host_size_t first) {
+  const iree_host_size_t capacity = output.capacity - first;
+  iree_host_size_t count = 1;
+  if (capacity > 1 && suffix.size >= spelling.size &&
+      memcmp(suffix.data, spelling.data, spelling.size) == 0) {
+    ++count;
+    iree_host_size_t offset = spelling.size;
+    const iree_host_size_t block_count = 16;
+    const iree_host_size_t block_size = block_count * spelling.size;
+    while (capacity - count >= block_count &&
+           suffix.size - offset >= block_size &&
+           memcmp(suffix.data + offset - spelling.size, suffix.data + offset,
+                  block_size) == 0) {
+      count += block_count;
+      offset += block_size;
+    }
+    while (count < capacity && suffix.size - offset >= spelling.size &&
+           memcmp(suffix.data + offset, spelling.data, spelling.size) == 0) {
+      ++count;
+      offset += spelling.size;
+    }
+  }
+  for (iree_host_size_t i = 0; i < count; ++i) {
+    output.token_ids[first + i] = id;
+  }
+  iree_tokenizer_postprocessor_assign_type_ids(&state->postprocessor, output,
+                                               first, count);
+  return count;
+}
+
 // Matches post-normalization special tokens in unmodified normalizer output.
 // Called after normalizer writes output, before segmenter reads.
 //
@@ -1218,7 +1204,7 @@ typedef enum iree_tokenizer_post_norm_match_result_e {
 // They are matched against NORMALIZED text, not raw input. For example, a token
 // "yesterday" with a lowercasing normalizer would match input "Yesterday".
 //
-// Without piece normalization the segmenter and matcher share a ring view.
+// Without piece normalization the segmenter and matcher share the same view.
 static iree_tokenizer_post_norm_match_result_t
 iree_tokenizer_encode_state_match_post_norm_special_tokens(
     iree_tokenizer_encode_state_t* state, iree_string_view_t normalized_text,
@@ -1244,7 +1230,7 @@ iree_tokenizer_encode_state_match_post_norm_special_tokens(
   }
 
   // Revisit only an unresolved spelling, even when earlier ordinary bytes
-  // remain in the ring or the piece window is compacted.
+  // remain in the transform buffer or the piece window is compacted.
   iree_host_size_t start =
       state->piece ? state->piece->position : state->segmenter_view_start;
   iree_host_size_t searched = state->post_norm_scan_position - start;
@@ -1270,25 +1256,26 @@ iree_tokenizer_encode_state_match_post_norm_special_tokens(
   if (!match.complete) {
     return IREE_TOKENIZER_POST_NORM_OPEN;
   }
-  if (*out_segment_limit > 0 ||
-      (state->piece && state->segmenter_view_start < state->write_position) ||
-      (state->segmenter_state &&
-       iree_tokenizer_segmenter_state_has_pending(state->segmenter_state))) {
+  if (*out_segment_limit > 0 || state->segmenter_open ||
+      (state->piece && state->segmenter_view_start < state->write_position)) {
     return IREE_TOKENIZER_POST_NORM_BOUNDARY;
   }
 
-  // Commit the token only after everything preceding it has drained.
-  output.token_ids[*total_tokens] = tokens->ids[match.index];
-  iree_tokenizer_postprocessor_assign_type_ids(&state->postprocessor, output,
-                                               *total_tokens, 1);
+  // Commit only after everything preceding the match has drained.
+  iree_string_view_t spelling =
+      iree_tokenizer_special_tokens_content(tokens, match.index);
+  iree_string_view_t suffix =
+      match.repeatable
+          ? iree_string_view_remove_prefix(normalized_text, spelling.size)
+          : iree_string_view_empty();
+  iree_host_size_t count = iree_tokenizer_emit_added_tokens(
+      state, tokens->ids[match.index], spelling, suffix, output, *total_tokens);
   if (output.token_offsets) {
-    output.token_offsets[*total_tokens].start = 0;
-    output.token_offsets[*total_tokens].end = 0;
+    memset(output.token_offsets + *total_tokens, 0,
+           count * sizeof(*output.token_offsets));
   }
-  ++*total_tokens;
-  iree_host_size_t consumed =
-      match.offset +
-      iree_tokenizer_special_tokens_content(tokens, match.index).size;
+  *total_tokens += count;
+  iree_host_size_t consumed = match.offset + count * spelling.size;
   state->post_norm_scan_position = start + consumed;
   if (state->piece) {
     iree_tokenizer_piece_state_consume(state->piece, consumed);
@@ -1296,7 +1283,6 @@ iree_tokenizer_encode_state_match_post_norm_special_tokens(
                                      state->piece);
   } else {
     state->segmenter_view_start += consumed;
-    state->read_position = state->segmenter_view_start;
   }
   return IREE_TOKENIZER_POST_NORM_MATCHED;
 }
@@ -1304,37 +1290,50 @@ iree_tokenizer_encode_state_match_post_norm_special_tokens(
 // Attempts to emit a deferred special token.
 // Returns true if a token was emitted (caller should re-pump).
 static bool iree_tokenizer_try_emit_pending_special_token(
-    iree_tokenizer_encode_state_t* state, iree_tokenizer_token_output_t output,
-    iree_host_size_t* total_tokens) {
-  if (state->pending_special_token < 0) {
+    iree_tokenizer_encode_state_t* state, iree_string_view_t* chunk,
+    iree_tokenizer_token_output_t output, iree_host_size_t* total_tokens) {
+  if (state->pending_raw_index == UINT32_MAX ||
+      *total_tokens == output.capacity ||
+      iree_tokenizer_encode_state_pipeline_has_content(state)) {
     return false;
   }
 
-  // Only emit when pipeline is flushed: no ring buffer content, no segments,
-  // and no normalizer-buffered data (e.g., NFC combining sequences).
-  bool pipeline_flushed =
-      !iree_tokenizer_encode_state_pipeline_has_content(state);
-  if (!pipeline_flushed) {
-    return false;
+  const iree_tokenizer_special_tokens_t* tokens =
+      &state->tokenizer->special_tokens;
+  const uint32_t index = state->pending_raw_index;
+  iree_string_view_t spelling =
+      iree_tokenizer_special_tokens_content(tokens, index);
+  // Retained bytes from a rejected longer prefix precede the caller's chunk.
+  iree_string_view_t suffix =
+      state->pending_raw_repeatable && !state->raw_prefix.size
+          ? *chunk
+          : iree_string_view_empty();
+  iree_host_size_t count = iree_tokenizer_emit_added_tokens(
+      state, tokens->ids[index], spelling, suffix, output, *total_tokens);
+  if (state->raw_token_callback) {
+    const iree_tokenizer_raw_token_run_t run = {
+        .byte_offset = state->pending_byte_offset,
+        .token_offset = state->output_begin + *total_tokens,
+        .count = count,
+        .byte_length = (uint32_t)spelling.size,
+        .id = tokens->ids[index],
+    };
+    state->raw_token_callback(state->raw_token_user_data, &run);
   }
-
-  // Emit the deferred token.
-  if (output.capacity > *total_tokens) {
-    output.token_ids[*total_tokens] = state->pending_special_token;
-    iree_tokenizer_postprocessor_assign_type_ids(&state->postprocessor, output,
-                                                 *total_tokens, 1);
-    (*total_tokens)++;
-    state->pending_special_token = -1;
-    if (state->piece) {
-      iree_tokenizer_piece_state_begin(&state->tokenizer->piece_normalizer,
-                                       state->piece);
-    }
-    return true;
+  if (count > 1) {
+    *chunk =
+        iree_string_view_remove_prefix(*chunk, (count - 1) * spelling.size);
   }
-  return false;
+  *total_tokens += count;
+  state->pending_raw_index = UINT32_MAX;
+  if (state->piece) {
+    iree_tokenizer_piece_state_begin(&state->tokenizer->piece_normalizer,
+                                     state->piece);
+  }
+  return true;
 }
 
-// Queues a batch for the model using logical ring positions. The model may
+// Queues a batch for the model using logical byte positions. The model may
 // consume it over several calls after the segmenter's input view advances.
 static void iree_tokenizer_encode_state_queue_segments(
     iree_tokenizer_encode_state_t* state, iree_host_size_t count) {
@@ -1346,7 +1345,7 @@ static void iree_tokenizer_encode_state_queue_segments(
 }
 
 // Drains one batch from a completed span. Every batch borrows the same bytes
-// and offset origin, including when the span crosses the physical ring wrap.
+// and offset origin until the last batch is queued.
 static iree_status_t iree_tokenizer_encode_state_drain_segment_span(
     iree_tokenizer_encode_state_t* state, bool* made_progress) {
   iree_host_size_t count = 0;
@@ -1359,6 +1358,7 @@ static iree_status_t iree_tokenizer_encode_state_drain_segment_span(
   if (!iree_tokenizer_segmenter_state_has_pending(state->segmenter_state)) {
     state->segmenter_view_start += state->finalizing_span.size;
     state->finalizing_span = iree_string_view_empty();
+    state->segmenter_open = false;
     *made_progress = true;
   } else {
     *made_progress |= count > 0;
@@ -1416,6 +1416,45 @@ static void iree_tokenizer_consume_raw(iree_tokenizer_encode_state_t* state,
   }
 }
 
+// Relieve transform pressure without inventing a segment boundary. A model
+// can split a passthrough span into independent segments, or take ownership
+// of bytes in an open segment while its selection is still unresolved.
+static iree_host_size_t iree_tokenizer_encode_state_take_prefix(
+    iree_tokenizer_encode_state_t* state, iree_string_view_t text) {
+  const iree_tokenizer_t* tokenizer = state->tokenizer;
+  if (!state->piece &&
+      iree_any_bit_set(tokenizer->special_tokens_post_norm.combined_flags,
+                       IREE_TOKENIZER_SPECIAL_TOKEN_FLAG_LSTRIP) &&
+      !iree_any_bit_set(state->flags,
+                        IREE_TOKENIZER_ENCODE_FLAG_NO_SPECIAL_TOKEN_MATCHING)) {
+    // A later normalized token can still remove trailing whitespace. With
+    // piece rewriting, matching already preceded the transform. A segmenter
+    // can lend from the view it scanned only if all those bytes are stable.
+    iree_host_size_t stable = iree_tokenizer_whitespace_start(text, text.size);
+    if (state->segmenter_state && stable < text.size) {
+      return 0;
+    }
+    text.size = stable;
+  }
+  if (!state->segmenter_state) {
+    iree_host_size_t split = iree_tokenizer_model_find_split(
+        tokenizer->model, text, /*complete=*/false);
+    if (split) {
+      return split;
+    }
+  }
+  if (!tokenizer->model->vtable->state_reclaim || text.size <= 1) {
+    return 0;
+  }
+  // Leave at least one byte so the next boundary closes this segment.
+  iree_host_size_t prefix =
+      state->segmenter_state
+          ? iree_tokenizer_segmenter_state_take_prefix(state->segmenter_state)
+          : text.size - 1;
+  state->partial_segment = prefix != 0;
+  return prefix;
+}
+
 // Internal helper: run one iteration of the encode pipeline.
 // Sets |out_made_progress| to true if data moved through the pipeline.
 static iree_status_t iree_tokenizer_encode_state_pump(
@@ -1425,22 +1464,12 @@ static iree_status_t iree_tokenizer_encode_state_pump(
   const iree_tokenizer_t* tokenizer = state->tokenizer;
   *out_made_progress = false;
 
-  // Reclaim bytes consumed without producing segments (for example whitespace).
-  // Logical positions continue across an empty ring; only stream reset starts
-  // a new coordinate space. Mirrored storage permits a full-capacity write at
-  // any physical position.
-  if (state->segment_count == state->segments_consumed &&
-      state->segmenter_view_start > state->read_position) {
-    state->read_position = state->segmenter_view_start;
-  }
-
   // Tokenize pending segments. Segments are produced by the segmenter and
   // queued for the model. Process them first to make room in the segment
   // buffer.
   if (state->segment_count > state->segments_consumed &&
       output->capacity > *total_tokens) {
-    // Keep logical segment positions intact across output backpressure. The
-    // segmenter's contiguous view has already prepared any mirrored bytes.
+    // Keep the origin and logical segment positions across output backpressure.
     iree_host_size_t pending_count =
         state->segment_count - state->segments_consumed;
     iree_tokenizer_segment_t* pending_base =
@@ -1448,25 +1477,20 @@ static iree_status_t iree_tokenizer_encode_state_pump(
     iree_tokenizer_segment_list_t pending_segments = {
         .count = pending_count,
         .values = pending_base,
-        .buffer_offset = state->read_position & ~state->capacity_mask,
+        .last_is_partial = state->partial_segment,
+        .buffer_offset = state->buffer_offset,
     };
-    iree_tokenizer_token_output_t sub_output = {
-        .capacity = output->capacity - *total_tokens,
-        .token_ids = &output->token_ids[*total_tokens],
-        .token_offsets = output->token_offsets
-                             ? &output->token_offsets[*total_tokens]
-                             : NULL,
-        .type_ids = output->type_ids ? &output->type_ids[*total_tokens] : NULL,
-    };
+    iree_tokenizer_token_output_t sub_output =
+        iree_tokenizer_sub_token_output(*output, *total_tokens);
 
     iree_host_size_t segments_consumed = 0;
     iree_host_size_t tokens_written = 0;
-    // The allocation's logical origin maps segments to storage, including the
-    // mirror region for segments crossing the physical wrap boundary.
+    // Models may read ahead across segments, so expose only the written
+    // bytes of the transform buffer.
     IREE_RETURN_IF_ERROR(iree_tokenizer_model_state_encode(
         state->model_state,
         iree_make_const_byte_span(state->transform_buffer.data,
-                                  state->transform_buffer.data_length),
+                                  state->write_position - state->buffer_offset),
         pending_segments, sub_output, &segments_consumed, &tokens_written));
 
     // Assign type_ids to model-produced tokens based on sequence phase.
@@ -1477,21 +1501,27 @@ static iree_status_t iree_tokenizer_encode_state_pump(
         &state->postprocessor, state->tokenizer->vocab, sub_output, 0,
         tokens_written);
 
+    if (IREE_UNLIKELY(state->partial_segment)) {
+      // The model keeps this segment open. Retire the batch once the model
+      // owns all its bytes, or resume the remaining borrow after backpressure.
+      iree_host_size_t reclaimed =
+          iree_tokenizer_model_state_reclaim(state->model_state);
+      pending_base->start += reclaimed;
+      *out_made_progress = reclaimed != 0;
+      if (pending_base->start == pending_base->end) {
+        segments_consumed = 1;
+        state->partial_segment = false;
+      }
+    }
     state->segments_consumed += segments_consumed;
     *total_tokens += tokens_written;
     if (segments_consumed > 0 || tokens_written > 0) {
       *out_made_progress = true;
     }
 
-    // If all segments consumed, advance read pointer to reclaim space.
-    // No data movement - ring buffer just advances the read position.
     if (state->segments_consumed >= state->segment_count) {
       state->segment_count = 0;
       state->segments_consumed = 0;
-      // Reclaim bytes up to segmenter_view_start. This includes both bytes
-      // that were converted to segments and bytes consumed by the segmenter
-      // without producing segments (buffering for word boundaries, etc.).
-      state->read_position = state->segmenter_view_start;
     }
   }
 
@@ -1499,9 +1529,24 @@ static iree_status_t iree_tokenizer_encode_state_pump(
   if (state->segment_count > state->segments_consumed) {
     return iree_ok_status();
   }
+  // Once feed fills its last slot, leave the next pull to the caller. An
+  // explicitly zero-capacity feed can still stage input, and finalization
+  // can close spans without emitting another ID.
+  if (*total_tokens == output->capacity && *total_tokens > 0 &&
+      state->phase == IREE_TOKENIZER_ENCODE_PHASE_PROCESS) {
+    return iree_ok_status();
+  }
   if (state->finalizing_span.data) {
     return iree_tokenizer_encode_state_drain_segment_span(state,
                                                           out_made_progress);
+  }
+
+  // Only the segmenter's unconsumed suffix is still live. Once the released
+  // prefix spans half the allocation, moving the suffix costs at most as
+  // many bytes as we just reclaimed. Every producer gets contiguous space.
+  if (IREE_UNLIKELY(state->segmenter_view_start - state->buffer_offset >=
+                    state->transform_buffer.data_length / 2)) {
+    iree_tokenizer_transform_relocate(state, state->transform_buffer);
   }
 
   // A raw token boundary or final input completes normalization only after
@@ -1509,7 +1554,7 @@ static iree_status_t iree_tokenizer_encode_state_pump(
   bool finishing_normalizer =
       state->phase == IREE_TOKENIZER_ENCODE_PHASE_NORMALIZE &&
       state->raw_prefix.size == 0;
-  if (state->pending_special_token >= 0 || finishing_normalizer) {
+  if (state->pending_raw_index != UINT32_MAX || finishing_normalizer) {
     if (state->normalizer_state) {
       iree_host_size_t bytes_written = 0;
       IREE_RETURN_IF_ERROR(iree_tokenizer_normalizer_state_finalize(
@@ -1527,21 +1572,15 @@ static iree_status_t iree_tokenizer_encode_state_pump(
   }
 
   // Emit the retained token after the preceding span and pipeline have drained.
-  if (iree_tokenizer_try_emit_pending_special_token(state, *output,
+  if (iree_tokenizer_try_emit_pending_special_token(state, chunk, *output,
                                                     total_tokens)) {
     *out_made_progress = true;
     return iree_ok_status();
   }
 
-  // Once the segmenter receives EOF, only its queued segments may reach the
-  // model. Re-entering process would reopen a completed producer.
-  if (state->phase >= IREE_TOKENIZER_ENCODE_PHASE_SEGMENT) {
-    return iree_ok_status();
-  }
-
   bool normalized_span_complete =
-      state->phase >= IREE_TOKENIZER_ENCODE_PHASE_MATCH ||
-      (state->pending_special_token >= 0 &&
+      state->phase == IREE_TOKENIZER_ENCODE_PHASE_MATCH ||
+      (state->pending_raw_index != UINT32_MAX &&
        (!state->normalizer_state ||
         !iree_tokenizer_normalizer_state_has_pending(state->normalizer_state)));
 
@@ -1557,8 +1596,7 @@ static iree_status_t iree_tokenizer_encode_state_pump(
   iree_string_view_t normalized_text =
       piece ? iree_make_string_view(piece->bytes + piece->begin,
                                     piece->end - piece->begin)
-            : iree_tokenizer_ring_get_view(state, state->segmenter_view_start,
-                                           state->write_position);
+            : iree_tokenizer_segmenter_input(state);
   iree_host_size_t post_norm_segment_limit = 0;
   iree_tokenizer_post_norm_match_result_t post_norm_result =
       iree_tokenizer_encode_state_match_post_norm_special_tokens(
@@ -1590,18 +1628,30 @@ static iree_status_t iree_tokenizer_encode_state_pump(
     bool split = false;
     iree_host_size_t consumed = iree_tokenizer_piece_state_process(
         &tokenizer->piece_normalizer, piece, normalized_text,
-        iree_tokenizer_ring_output(state),
-        state->segmenter_view_start < state->write_position, &written, &split);
-    iree_tokenizer_ring_commit(state, written);
+        iree_tokenizer_transform_output(state),
+        state->segmenter_open ||
+            state->segmenter_view_start < state->write_position,
+        &written, &split);
+    state->write_position += written;
     *out_made_progress |= consumed > 0 || written > 0;
     piece_blocked = !split && consumed < normalized_text.size;
     span_complete = split || (span_complete && !piece_blocked);
-    normalized_text = iree_tokenizer_ring_get_view(
-        state, state->segmenter_view_start, state->write_position);
+    normalized_text = iree_tokenizer_segmenter_input(state);
   }
-  if (normalized_text.size > 0 ||
-      (post_norm_boundary && state->segmenter_state &&
-       iree_tokenizer_segmenter_state_has_pending(state->segmenter_state))) {
+  // A word break, confirmed added token, or EOF closes the ordinary span
+  // even if all its text was consumed. A possible token prefix only limits
+  // which bytes can reach the still-open segmenter.
+  if (span_complete && state->segmenter_state &&
+      (normalized_text.size || state->segmenter_open)) {
+    state->finalizing_span = normalized_text;
+    return iree_tokenizer_encode_state_drain_segment_span(state,
+                                                          out_made_progress);
+  }
+  // Reserve the producer's write before advancing the segmenter. The new
+  // batch may still borrow any of the bytes the segmenter consumes below.
+  iree_mutable_string_view_t destination =
+      iree_tokenizer_normalizer_output(state);
+  if (normalized_text.size > 0) {
     iree_tokenizer_segment_output_t segment_output =
         iree_tokenizer_make_segment_output(state->segments,
                                            IREE_TOKENIZER_SEGMENT_BATCH_SIZE);
@@ -1609,25 +1659,21 @@ static iree_status_t iree_tokenizer_encode_state_pump(
     iree_host_size_t bytes_consumed = 0;
     iree_host_size_t segments_produced = 0;
     if (state->segmenter_state) {
+      state->segmenter_open = true;
       IREE_RETURN_IF_ERROR(iree_tokenizer_segmenter_state_process(
           state->segmenter_state, normalized_text, segment_output,
           &bytes_consumed, &segments_produced));
     } else if (span_complete) {
-      // Without a pre-tokenizer the entire unmatched span is one segment.
-      // Producer output chunks do not establish segmentation boundaries.
+      // The whole unmatched span is one segment unless the model can prove
+      // that processing a shorter prefix gives exactly the same output.
+      bytes_consumed = iree_tokenizer_model_find_split(
+          tokenizer->model, normalized_text, /*complete=*/true);
+      if (!bytes_consumed) {
+        bytes_consumed = normalized_text.size;
+      }
       segment_output.values[0].start = 0;
-      segment_output.values[0].end = normalized_text.size;
-      bytes_consumed = normalized_text.size;
+      segment_output.values[0].end = bytes_consumed;
       segments_produced = 1;
-    }
-
-    // Only an established producer boundary can finish a pending segment.
-    // A possible added-token prefix reserves bytes without ending the span.
-    if (bytes_consumed == 0 && segments_produced == 0 && span_complete &&
-        state->segmenter_state) {
-      state->finalizing_span = normalized_text;
-      return iree_tokenizer_encode_state_drain_segment_span(state,
-                                                            out_made_progress);
     }
 
     iree_tokenizer_encode_state_queue_segments(state, segments_produced);
@@ -1655,10 +1701,9 @@ static iree_status_t iree_tokenizer_encode_state_pump(
   }
 
   const iree_tokenizer_special_tokens_t* tokens = &tokenizer->special_tokens;
-  iree_mutable_string_view_t destination =
-      iree_tokenizer_normalizer_output(state);
   iree_host_size_t write_space = destination.size;
-  if (raw.size > 0 && state->pending_special_token < 0 &&
+  iree_host_size_t ordinary_length = raw.size;
+  if (raw.size > 0 && state->pending_raw_index == UINT32_MAX &&
       !iree_tokenizer_special_tokens_is_empty(tokens) &&
       !iree_any_bit_set(state->flags,
                         IREE_TOKENIZER_ENCODE_FLAG_NO_SPECIAL_TOKEN_MATCHING)) {
@@ -1669,12 +1714,14 @@ static iree_status_t iree_tokenizer_encode_state_pump(
     bool raw_complete = state->phase == IREE_TOKENIZER_ENCODE_PHASE_NORMALIZE;
     iree_tokenizer_special_token_match_t match =
         iree_tokenizer_special_tokens_find(tokens, window, raw_complete);
-    iree_host_size_t safe = match.offset;
-    if (safe > 0 && tokens->has_lstrip) {
-      safe = iree_tokenizer_raw_lstrip_prefix(tokens, raw, write_space,
-                                              raw_complete, &window, &match);
+    ordinary_length = match.offset;
+    if (ordinary_length > 0 &&
+        iree_any_bit_set(tokens->combined_flags,
+                         IREE_TOKENIZER_SPECIAL_TOKEN_FLAG_LSTRIP)) {
+      ordinary_length = iree_tokenizer_raw_lstrip_prefix(
+          tokens, raw, write_space, raw_complete, &window, &match);
     }
-    if (safe == 0) {
+    if (ordinary_length == 0) {
       iree_tokenizer_special_token_flags_t flags = tokens->flags[match.index];
       iree_string_view_t spelling =
           iree_tokenizer_special_tokens_content(tokens, match.index);
@@ -1705,34 +1752,44 @@ static iree_status_t iree_tokenizer_encode_state_pump(
                                     *chunk, consumed - retained, chunk->size);
         }
       }
+      if (state->raw_token_callback) {
+        // A previous feed may already have accepted part of this spelling.
+        state->pending_byte_offset = state->input_end - chunk->size -
+                                     state->raw_prefix.size + match.offset;
+      }
       iree_tokenizer_consume_raw(state, chunk, consumed);
       state->first_consumed_by_special_token |= state->write_position == 0;
-      state->pending_special_token = tokens->ids[match.index];
+      state->pending_raw_index = match.index;
+      state->pending_raw_repeatable = match.repeatable;
       if (!state->normalizer_state) {
-        iree_tokenizer_try_emit_pending_special_token(state, *output,
+        iree_tokenizer_try_emit_pending_special_token(state, chunk, *output,
                                                       total_tokens);
       }
       *out_made_progress = true;
       return iree_ok_status();
     }
-    raw.size = safe;
   }
 
   // Recovered and newly arrived bytes share one path to the normalizer.
   // A pending raw token ends the preceding span and must drain first.
-  if (write_space > 0 && raw.size > 0 && state->pending_special_token < 0) {
+  if (write_space > 0 && ordinary_length > 0 &&
+      state->pending_raw_index == UINT32_MAX) {
     iree_host_size_t bytes_consumed = 0;
     iree_host_size_t bytes_written = 0;
-    iree_host_size_t length = iree_min(raw.size, write_space);
+    iree_host_size_t length = iree_min(ordinary_length, write_space);
     if (state->normalizer_state) {
       // Only complete codepoints go to normalization. A tail clipped by
       // producer credit may need growth, whereas a split in the input must
       // wait for more bytes.
       length -= iree_unicode_utf8_incomplete_tail_length(raw.data, length);
-      if (length == 0 && raw.size <= write_space) {
-        if (state->phase == IREE_TOKENIZER_ENCODE_PHASE_NORMALIZE) {
-          return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
-                                  "encode input ends with incomplete UTF-8");
+      if (length == 0 && ordinary_length <= write_space) {
+        // Only the end of an open feed can supply continuation bytes.
+        // A raw added token or end of input closes the normalization span.
+        if (ordinary_length < raw.size ||
+            state->phase == IREE_TOKENIZER_ENCODE_PHASE_NORMALIZE) {
+          return iree_make_status(
+              IREE_STATUS_INVALID_ARGUMENT,
+              "normalization span ends with incomplete UTF-8");
         }
         return iree_ok_status();
       }
@@ -1756,26 +1813,35 @@ static iree_status_t iree_tokenizer_encode_state_pump(
     *out_made_progress |= bytes_consumed > 0 || bytes_written > 0;
   }
 
-  // Input segmentation, not storage capacity, establishes model boundaries.
-  // If more input is blocked by retained bytes, grow the ring and retry the
-  // same producer state. Output backpressure never triggers growth.
-  bool ring_blocked =
+  // Consult the segmenter and model only under buffer pressure. If neither
+  // can release a prefix, grow and retry the same producer state.
+  // Output backpressure never triggers a search or growth.
+  bool transform_blocked =
       piece ? piece_blocked
             : chunk->size > 0 ||
                   state->phase == IREE_TOKENIZER_ENCODE_PHASE_NORMALIZE;
-  if (!*out_made_progress && output->capacity > *total_tokens && ring_blocked &&
-      iree_tokenizer_ring_used(state) > 0 &&
+  if (!*out_made_progress && output->capacity > *total_tokens &&
+      transform_blocked &&
+      state->write_position > state->segmenter_view_start &&
       state->segment_count <= state->segments_consumed) {
-    IREE_RETURN_IF_ERROR(iree_tokenizer_ring_grow(state));
+    iree_host_size_t split =
+        iree_tokenizer_encode_state_take_prefix(state, normalized_text);
+    if (split) {
+      state->segments[0] = (iree_tokenizer_segment_t){0, split};
+      iree_tokenizer_encode_state_queue_segments(state, 1);
+      state->segmenter_view_start += split;
+    } else {
+      IREE_RETURN_IF_ERROR(iree_tokenizer_transform_grow(state));
+    }
     *out_made_progress = true;
   }
   return iree_ok_status();
 }
 
-static iree_status_t iree_tokenizer_encode_state_feed_internal(
+iree_status_t iree_tokenizer_encode_state_feed(
     iree_tokenizer_encode_state_t* state, iree_string_view_t chunk,
-    iree_tokenizer_token_output_t output, bool is_final_input,
-    iree_host_size_t* out_bytes_consumed, iree_host_size_t* out_token_count) {
+    iree_tokenizer_token_output_t output, iree_host_size_t* out_bytes_consumed,
+    iree_host_size_t* out_token_count) {
   IREE_ASSERT_ARGUMENT(state);
   IREE_ASSERT_ARGUMENT(output.token_ids);
   IREE_ASSERT_ARGUMENT(out_bytes_consumed);
@@ -1797,6 +1863,9 @@ static iree_status_t iree_tokenizer_encode_state_feed_internal(
   }
 
   iree_host_size_t original_chunk_size = chunk.size;
+  if (state->raw_token_callback) {
+    state->input_end += chunk.size;
+  }
   iree_host_size_t total_tokens = 0;
 
   // Emit prefix special tokens before any model tokens.
@@ -1812,47 +1881,12 @@ static iree_status_t iree_tokenizer_encode_state_feed_internal(
   }
 
   *out_bytes_consumed = original_chunk_size - chunk.size;
-  *out_token_count = total_tokens;
-
-  // Only complete-input callers know that no further input or output capacity
-  // will arrive. A streaming caller retains unconsumed bytes while waiting for
-  // more input (including a split UTF-8 codepoint) or output credit.
-  if (iree_status_is_ok(status) && is_final_input && chunk.size > 0 &&
-      *out_bytes_consumed == 0 && total_tokens == 0) {
-    if (output.capacity == 0) {
-      return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
-                              "encode: output buffer full with input remaining "
-                              "(pending_input=%" PRIhsz " bytes)",
-                              chunk.size);
-    }
-    if (iree_unicode_utf8_incomplete_tail_length(chunk.data, chunk.size) ==
-        chunk.size) {
-      return iree_make_status(
-          IREE_STATUS_INVALID_ARGUMENT,
-          "encode input ends with incomplete UTF-8 sequence "
-          "(%" PRIhsz " trailing bytes)",
-          chunk.size);
-    }
-    return iree_make_status(
-        IREE_STATUS_INTERNAL,
-        "encode pump invariant violated: no progress with output room "
-        "and no pending pipeline data "
-        "(logical_capacity=%" PRIhsz " bytes, used=%" PRIhsz
-        " bytes, pending_input=%" PRIhsz " bytes)",
-        state->capacity_mask + 1, state->write_position - state->read_position,
-        chunk.size);
+  if (state->raw_token_callback) {
+    state->input_end -= chunk.size;
+    state->output_begin += total_tokens;
   }
-
+  *out_token_count = total_tokens;
   return status;
-}
-
-iree_status_t iree_tokenizer_encode_state_feed(
-    iree_tokenizer_encode_state_t* state, iree_string_view_t chunk,
-    iree_tokenizer_token_output_t output, iree_host_size_t* out_bytes_consumed,
-    iree_host_size_t* out_token_count) {
-  return iree_tokenizer_encode_state_feed_internal(
-      state, chunk, output, /*is_final_input=*/false, out_bytes_consumed,
-      out_token_count);
 }
 
 static iree_status_t iree_tokenizer_encode_state_finalize_internal(
@@ -1882,7 +1916,7 @@ static iree_status_t iree_tokenizer_encode_state_finalize_internal(
         IREE_TOKENIZER_POSTPROCESSOR_PHASE_PREFIX) {
       break;
     }
-    if (state->phase <= IREE_TOKENIZER_ENCODE_PHASE_MODEL) {
+    if (state->phase <= IREE_TOKENIZER_ENCODE_PHASE_MATCH) {
       iree_string_view_t empty = iree_string_view_empty();
       status = iree_tokenizer_encode_state_pump(state, &empty, &output,
                                                 &total_tokens, &made_progress);
@@ -1892,7 +1926,7 @@ static iree_status_t iree_tokenizer_encode_state_finalize_internal(
       if (state->segment_count > state->segments_consumed) {
         break;
       }
-      if (state->pending_special_token >= 0 &&
+      if (state->pending_raw_index != UINT32_MAX &&
           total_tokens == output.capacity) {
         break;
       }
@@ -1903,21 +1937,7 @@ static iree_status_t iree_tokenizer_encode_state_finalize_internal(
           iree_tokenizer_encode_state_pipeline_has_content(state)) {
         break;
       }
-      state->phase = IREE_TOKENIZER_ENCODE_PHASE_SEGMENT;
-      if (state->segmenter_state) {
-        state->finalizing_span = iree_tokenizer_ring_get_view(
-            state, state->segmenter_view_start, state->write_position);
-        status = iree_tokenizer_encode_state_drain_segment_span(state,
-                                                                &made_progress);
-      }
-    }
-    if (state->phase == IREE_TOKENIZER_ENCODE_PHASE_SEGMENT) {
-      if (!state->finalizing_span.data) {
-        state->segmenter_view_start = state->write_position;
-        state->phase = IREE_TOKENIZER_ENCODE_PHASE_MODEL;
-        made_progress = true;
-      }
-      continue;
+      state->phase = IREE_TOKENIZER_ENCODE_PHASE_MODEL;
     }
     if (state->phase == IREE_TOKENIZER_ENCODE_PHASE_MODEL) {
       iree_tokenizer_token_output_t remaining =
@@ -1956,6 +1976,9 @@ static iree_status_t iree_tokenizer_encode_state_finalize_internal(
         state->phase = IREE_TOKENIZER_ENCODE_PHASE_DONE;
       }
     }
+  }
+  if (state->raw_token_callback) {
+    state->output_begin += total_tokens;
   }
   *out_token_count = total_tokens;
   return status;

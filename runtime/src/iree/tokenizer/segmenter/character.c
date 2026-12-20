@@ -244,6 +244,16 @@ static void iree_tokenizer_character_scan(
       // for another delimiter or the end of the input span.
       delivered =
           iree_tokenizer_delimiter_emit_through(emitter, state->pending_end);
+    } else {
+      // Once in a gap, adjacent ASCII letters only advance the byte cursor.
+      // They never match punctuation, digits, or whitespace.
+      while (position < input.size) {
+        const uint32_t lower = (uint8_t)input.data[position] | 0x20u;
+        if (lower < 'a' || lower > 'z') {
+          break;
+        }
+        ++position;
+      }
     }
     if (!delivered) {
       position = start;
@@ -304,6 +314,14 @@ static iree_status_t iree_tokenizer_segmenter_character_state_finalize(
   return iree_ok_status();
 }
 
+static iree_host_size_t iree_tokenizer_segmenter_character_state_take_prefix(
+    iree_tokenizer_segmenter_state_t* state) {
+  iree_tokenizer_segmenter_character_state_t* self =
+      (iree_tokenizer_segmenter_character_state_t*)state;
+  return iree_tokenizer_delimiter_take_prefix(&self->delivery,
+                                              self->delivery.scan_end);
+}
+
 static bool iree_tokenizer_segmenter_character_state_has_pending(
     const iree_tokenizer_segmenter_state_t* state) {
   const iree_tokenizer_segmenter_character_state_t* self =
@@ -326,4 +344,6 @@ static const iree_tokenizer_segmenter_vtable_t
         .state_finalize = iree_tokenizer_segmenter_character_state_finalize,
         .state_has_pending =
             iree_tokenizer_segmenter_character_state_has_pending,
+        .state_take_prefix =
+            iree_tokenizer_segmenter_character_state_take_prefix,
 };

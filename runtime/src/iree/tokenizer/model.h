@@ -136,12 +136,19 @@ struct iree_tokenizer_model_vtable_t {
                                   iree_host_size_t* out_token_count);
   // Reports unresolved input or retained output awaiting completion.
   bool (*state_has_pending)(const iree_tokenizer_model_state_t* state);
-  // Releases leading input bytes without changing logical token coordinates.
+  // Optional support for reclaiming an open segment. Given a nonempty
+  // partial segment and output space, state_encode must produce tokens or
+  // let state_reclaim release leading bytes, even across a split scalar.
+  // Models requiring a complete segment leave this NULL.
   iree_host_size_t (*state_reclaim)(iree_tokenizer_model_state_t* state);
   // Borrows the vocabulary spelling for a valid token ID.
   iree_status_t (*get_token_string)(const iree_tokenizer_model_t* model,
                                     iree_tokenizer_token_id_t token_id,
                                     iree_string_view_t* out_string);
+  // Optional interior boundary for an independently encodable prefix.
+  // Returns zero if the model needs the whole span or prefers to keep it.
+  iree_host_size_t (*find_split)(const iree_tokenizer_model_t* model,
+                                 iree_string_view_t input, bool complete);
 };
 
 //===----------------------------------------------------------------------===//
@@ -243,7 +250,22 @@ static inline bool iree_tokenizer_model_state_has_pending(
 // after reclamation. Returns zero when no further input can be released.
 static inline iree_host_size_t iree_tokenizer_model_state_reclaim(
     iree_tokenizer_model_state_t* state) {
-  return state->model->vtable->state_reclaim(state);
+  return state->model->vtable->state_reclaim
+             ? state->model->vtable->state_reclaim(state)
+             : 0;
+}
+
+// Finds a byte offset strictly inside |input|, or zero to keep it intact.
+// Encoding the two sides as separate complete segments preserves all IDs and
+// logical offsets. If !|complete|, this must hold for every continuation.
+// The caller supplies only committed input, excluding bytes a pending match
+// could remove. This query neither consumes input nor retains any state.
+static inline iree_host_size_t iree_tokenizer_model_find_split(
+    const iree_tokenizer_model_t* model, iree_string_view_t input,
+    bool complete) {
+  return model->vtable->find_split
+             ? model->vtable->find_split(model, input, complete)
+             : 0;
 }
 
 // Looks up the string representation of a token ID. The returned string is

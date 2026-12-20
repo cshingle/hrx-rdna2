@@ -77,6 +77,16 @@ typedef uint32_t loom_amdgpu_fp8_decode_plan_capabilities_t;
 loom_amdgpu_fp8_decode_value_flags_t
 loom_amdgpu_fp8_decode_value_flags_from_facts(loom_value_facts_t facts);
 
+typedef enum loom_amdgpu_fp8_scale_kind_e {
+  LOOM_AMDGPU_FP8_SCALE_IDENTITY,
+  LOOM_AMDGPU_FP8_SCALE_EXPONENT,
+  LOOM_AMDGPU_FP8_SCALE_MULTIPLY,
+} loom_amdgpu_fp8_scale_kind_t;
+
+// Classifies a scalar or single-element F32 scale for pair conversion.
+loom_amdgpu_fp8_scale_kind_t loom_amdgpu_fp8_classify_f32_scale(
+    const loom_value_fact_table_t* fact_table, loom_value_id_t scale);
+
 // Returns the source format accepted by native conversion descriptors for an
 // exact FP8 payload and its proven content facts. NONE requires exact software
 // conversion on targets whose native instruction has different semantics.
@@ -165,7 +175,6 @@ typedef enum loom_amdgpu_fp8_native_descriptor_flag_bits_e {
   LOOM_AMDGPU_FP8_NATIVE_DESCRIPTOR_FLAG_NONE = 0u,
   LOOM_AMDGPU_FP8_NATIVE_DESCRIPTOR_FLAG_HAS_LANE = 1u << 0,
   LOOM_AMDGPU_FP8_NATIVE_DESCRIPTOR_FLAG_HAS_PAIR = 1u << 1,
-  LOOM_AMDGPU_FP8_NATIVE_DESCRIPTOR_FLAG_HAS_BYTE_SELECT_FAMILY = 1u << 2,
 } loom_amdgpu_fp8_native_descriptor_flag_bits_t;
 typedef uint32_t loom_amdgpu_fp8_native_descriptor_flags_t;
 
@@ -302,12 +311,12 @@ bool loom_amdgpu_fp8_format(
     loom_scalar_type_t* out_element_type,
     loom_scalar_type_fp8_format_t* out_format);
 
-// Returns the native unscaled FP8/BF8 conversion descriptor refs for the
-// descriptor-compatible source format and result element type pair.
-bool loom_amdgpu_fp8_native_descriptor_refs(
+// Returns the immutable descriptor refs for this native unscaled FP8/BF8
+// conversion, or NULL if the source and result formats have no native row.
+const loom_amdgpu_fp8_native_descriptor_refs_t*
+loom_amdgpu_fp8_native_descriptor_refs(
     loom_value_fact_numeric_format_flags_t descriptor_source_format,
-    loom_scalar_type_t result_element_type,
-    loom_amdgpu_fp8_native_descriptor_refs_t* out_refs);
+    loom_scalar_type_t result_element_type);
 
 // Returns native unscaled FP8/BF8 conversion descriptors for the
 // descriptor-compatible source format and result element type pair. The

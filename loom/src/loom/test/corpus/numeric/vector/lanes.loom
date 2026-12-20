@@ -174,6 +174,268 @@ check.scenario @word_lanes_all_bits {
   check.return
 }
 
+// Select six words both within and across eight-lane registers, then
+// take three bytes from a single computed word.
+func.def @partial_windows(%input_buffer: buffer, %result_buffer: buffer) {
+  %input, %result = buffer.assume.noalias %input_buffer, %result_buffer : buffer, buffer
+  %base = index.constant 0 : offset
+  %source = buffer.view %input[%base] : buffer -> view<16xi32>
+  %output = buffer.view %result[%base] : buffer -> view<13xi32>
+  %words = vector.load %source[0] : view<16xi32> -> vector<16xi32>
+  %increment = vector.splati 1 : vector<16xi32>
+  %adjusted = vector.addi %words, %increment : vector<16xi32>
+  %head = vector.slice %adjusted[0] : vector<16xi32> -> vector<6xi32>
+  %middle = vector.slice %adjusted[6] : vector<16xi32> -> vector<6xi32>
+  vector.store %head, %output[0] : vector<6xi32>, view<13xi32>
+  vector.store %middle, %output[6] : vector<6xi32>, view<13xi32>
+  %last = vector.slice %adjusted[15] : vector<16xi32> -> vector<1xi32>
+  %bytes = vector.bitcast %last : vector<1xi32> to vector<4xi8>
+  %upper = vector.slice %bytes[1] : vector<4xi8> -> vector<3xi8>
+  %padding = vector.splati 0 : vector<1xi8>
+  %padded = vector.concat<0> %upper, %padding : vector<3xi8>, vector<1xi8> -> vector<4xi8>
+  %result_word = vector.bitcast %padded : vector<4xi8> to vector<1xi32>
+  vector.store %result_word, %output[12] : vector<1xi32>, view<13xi32>
+  func.return
+}
+
+check.scenario @partial_window_values {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    // A step of 0x01020304 distinguishes every byte of the last word.
+    %input = check.generate.iota offset(0) step(16909060) : tensor<16xi32>
+    %output = check.generate.fill value(-1) : tensor<13xi32>
+    %words = check.tensor.view %output offset(0) : tensor<13xi32> -> tensor<12xi32>
+    %bytes = check.tensor.view %output offset(48) : tensor<13xi32> -> tensor<1xi32>
+    %selected = check.generate.iota offset(1) step(16909060) : tensor<12xi32>
+    // (15 * 0x01020304 + 1) >> 8.
+    %upper = check.generate.fill value(990765) : tensor<1xi32>
+    check.compare<@partial_windows>(%input, %output) : (tensor<16xi32>, tensor<13xi32>) -> () {
+      check.expect.bitwise actual(%words) expected(%selected) : tensor<12xi32>
+      check.expect.bitwise actual(%bytes) expected(%upper) : tensor<1xi32>
+    }
+  }
+  check.return
+}
+
+// Reading the prefix at its use would copy the suffix twice. The middle
+// of the snapshot is never selected and must remain intact.
+func.def @exchange_windows(%data: buffer) {
+  %base = index.constant 0 : offset
+  %view = buffer.view %data[%base] : buffer -> view<1024xi32>
+  %words = vector.load %view[0] : view<1024xi32> -> vector<1024xi32>
+  %suffix = vector.slice %words[1008] : vector<1024xi32> -> vector<16xi32>
+  vector.store %suffix, %view[0] : vector<16xi32>, view<1024xi32>
+  %prefix = vector.slice %words[0] : vector<1024xi32> -> vector<16xi32>
+  vector.store %prefix, %view[1008] : vector<16xi32>, view<1024xi32>
+  func.return
+}
+
+func.def @exchange_windows_oracle(%data: buffer) {
+  %base = index.constant 0 : offset
+  %view = buffer.view %data[%base] : buffer -> view<1024xi32>
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %width = index.constant 16 : index
+  %suffix = index.constant 1008 : index
+  scf.for %first = [%c0 to %width step %c1] {
+    %last = index.add %first, %suffix : index
+    %left = view.load %view[%first] : view<1024xi32> -> i32
+    %right = view.load %view[%last] : view<1024xi32> -> i32
+    view.store %left, %view[%last] : i32, view<1024xi32>
+    view.store %right, %view[%first] : i32, view<1024xi32>
+  }
+  func.return
+}
+
+check.scenario @exchange_windows_values {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %data = check.generate.iota offset(-512) step(1) : tensor<1024xi32>
+    check.compare<@exchange_windows, @exchange_windows_oracle>(%data) : (tensor<1024xi32>) -> () {
+      check.expect.bitwise actual(%data) expected(%data) : tensor<1024xi32>
+    }
+  }
+  check.return
+}
+
+// Both operands name the same snapshot. Its prefix is overwritten before the
+// second slice, so only the arithmetic can move to that slice.
+func.def @exchange_sums(%data: buffer) {
+  %base = index.constant 0 : offset
+  %view = buffer.view %data[%base] : buffer -> view<256xi32>
+  %words = vector.load %view[0] : view<256xi32> -> vector<256xi32>
+  %sum = vector.addi %words, %words : vector<256xi32>
+  %suffix = vector.slice %sum[128] : vector<256xi32> -> vector<128xi32>
+  vector.store %suffix, %view[0] : vector<128xi32>, view<256xi32>
+  %prefix = vector.slice %sum[0] : vector<256xi32> -> vector<128xi32>
+  vector.store %prefix, %view[128] : vector<128xi32>, view<256xi32>
+  func.return
+}
+
+func.def @exchange_sums_oracle(%data: buffer) {
+  %base = index.constant 0 : offset
+  %view = buffer.view %data[%base] : buffer -> view<256xi32>
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %half = index.constant 128 : index
+  scf.for %first = [%c0 to %half step %c1] {
+    %last = index.add %first, %half : index
+    %left = view.load %view[%first] : view<256xi32> -> i32
+    %right = view.load %view[%last] : view<256xi32> -> i32
+    %left_sum = scalar.addi %left, %left : i32
+    %right_sum = scalar.addi %right, %right : i32
+    view.store %left_sum, %view[%last] : i32, view<256xi32>
+    view.store %right_sum, %view[%first] : i32, view<256xi32>
+  }
+  func.return
+}
+
+check.scenario @exchange_sums_values {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %data = check.generate.iota offset(-128) step(1) : tensor<256xi32>
+    check.compare<@exchange_sums, @exchange_sums_oracle>(%data) : (tensor<256xi32>) -> () {
+      check.expect.bitwise actual(%data) expected(%data) : tensor<256xi32>
+    }
+  }
+  check.return
+}
+
+// The destination lies between two overlapping inputs. Neither forward nor
+// backward stores preserve both observations. Include a single-lane tail.
+func.def @shifted_sums(%data: buffer) {
+  %base = index.constant 0 : offset
+  %view = buffer.view %data[%base] : buffer -> view<264xi32>
+  %a = vector.load %view[0] : view<264xi32> -> vector<257xi32>
+  %b = vector.load %view[7] : view<264xi32> -> vector<257xi32>
+  %sum = vector.addi %a, %b : vector<257xi32>
+  %bias = vector.splati 1 : vector<257xi32>
+  %result = vector.addi %sum, %bias : vector<257xi32>
+  vector.store %result, %view[3] : vector<257xi32>, view<264xi32>
+  func.return
+}
+
+check.scenario @shifted_sums_values {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %data = check.generate.iota offset(0) step(1) : tensor<264xi32>
+    %prefix = check.tensor.view %data offset(0) : tensor<264xi32> -> tensor<3xi32>
+    %result = check.tensor.view %data offset(12) : tensor<264xi32> -> tensor<257xi32>
+    %suffix = check.tensor.view %data offset(1040) : tensor<264xi32> -> tensor<4xi32>
+    %first = check.generate.iota offset(0) step(1) : tensor<3xi32>
+    %sums = check.generate.iota offset(8) step(2) : tensor<257xi32>
+    %last = check.generate.iota offset(260) step(1) : tensor<4xi32>
+    check.compare<@shifted_sums>(%data) : (tensor<264xi32>) -> () {
+      check.expect.bitwise actual(%prefix) expected(%first) : tensor<3xi32>
+      check.expect.bitwise actual(%result) expected(%sums) : tensor<257xi32>
+      check.expect.bitwise actual(%suffix) expected(%last) : tensor<4xi32>
+    }
+  }
+  check.return
+}
+
+// Each 96-lane input fits on its own. Two input tuples and a result can
+// exceed the packet budget together. Only the first store may group its
+// reads at the destination: it overwrites both inputs of the second sum.
+func.def @overlapping_sums(%data: buffer) {
+  %base = index.constant 0 : offset
+  %view = buffer.view %data[%base] : buffer -> view<193xi32>
+  %b = vector.load %view[1] : view<193xi32> -> vector<96xi32>
+  %c = vector.load %view[2] : view<193xi32> -> vector<96xi32>
+  %a = vector.load %view[0] : view<193xi32> -> vector<96xi32>
+  %d = vector.load %view[3] : view<193xi32> -> vector<96xi32>
+  %outer = vector.addi %a, %d : vector<96xi32>
+  vector.store %outer, %view[1] : vector<96xi32>, view<193xi32>
+  %inner = vector.addi %b, %c : vector<96xi32>
+  vector.store %inner, %view[97] : vector<96xi32>, view<193xi32>
+  func.return
+}
+
+check.scenario @overlapping_sums_values {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %data = check.generate.iota offset(0) step(1) : tensor<193xi32>
+    %outer = check.tensor.view %data offset(4) : tensor<193xi32> -> tensor<96xi32>
+    %inner = check.tensor.view %data offset(388) : tensor<193xi32> -> tensor<96xi32>
+    %sums = check.generate.iota offset(3) step(2) : tensor<96xi32>
+    check.compare<@overlapping_sums>(%data) : (tensor<193xi32>) -> () {
+      check.expect.bitwise actual(%outer) expected(%sums) : tensor<96xi32>
+      check.expect.bitwise actual(%inner) expected(%sums) : tensor<96xi32>
+    }
+  }
+  check.return
+}
+
+// The sum itself lands past both inputs. Its header overwrites the last
+// element of the second input, so only the first read can cross that store.
+func.def @sum_with_overlapping_header(%data: buffer) {
+  %start = index.constant 0 : offset
+  %middle = index.constant 384 : offset
+  %header = index.constant 764 : offset
+  %a = buffer.view %data[%start] : buffer -> view<96xi32>
+  %b = buffer.view %data[%middle] : buffer -> view<96xi32>
+  %out = buffer.view %data[%header] : buffer -> view<97xi32>
+  %first = scalar.constant 94 : i32
+  %x = vector.load %a[0] : view<96xi32> -> vector<96xi32>
+  %y = vector.load %b[0] : view<96xi32> -> vector<96xi32>
+  view.store %first, %out[0] : i32, view<97xi32>
+  %sum = vector.addi %x, %y : vector<96xi32>
+  vector.store %sum, %out[1] : vector<96xi32>, view<97xi32>
+  func.return
+}
+
+check.scenario @sum_with_overlapping_header_values {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %data = check.generate.iota offset(0) step(1) : tensor<288xi32>
+    %result = check.tensor.view %data offset(764) : tensor<288xi32> -> tensor<97xi32>
+    %expected = check.generate.iota offset(94) step(2) : tensor<97xi32>
+    check.compare<@sum_with_overlapping_header>(%data) : (tensor<288xi32>) -> () {
+      check.expect.bitwise actual(%result) expected(%expected) : tensor<97xi32>
+    }
+  }
+  check.return
+}
+
+// Storing the trailing bytes first overwrites words in the leading window.
+// The incomplete final packet must also preserve the three untouched bytes.
+func.def @compact_windows(%data: buffer) {
+  %base = index.constant 0 : offset
+  %words = buffer.view %data[%base] : buffer -> view<256xi32>
+  %bytes = buffer.view %data[%base] : buffer -> view<256xi8>
+  %input = vector.load %words[0] : view<256xi32> -> vector<253xi32>
+  %packed = vector.trunci %input : vector<253xi32> to vector<253xi8>
+  %mask = vector.splati 3 : vector<253xi8>
+  %result = vector.xori %packed, %mask : vector<253xi8>
+  %suffix = vector.slice %result[126] : vector<253xi8> -> vector<127xi8>
+  vector.store %suffix, %bytes[126] : vector<127xi8>, view<256xi8>
+  %prefix = vector.slice %result[0] : vector<253xi8> -> vector<126xi8>
+  vector.store %prefix, %bytes[0] : vector<126xi8>, view<256xi8>
+  func.return
+}
+
+// Forward scalar stores only touch words the oracle has already read.
+func.def @compact_windows_oracle(%data: buffer) {
+  %base = index.constant 0 : offset
+  %words = buffer.view %data[%base] : buffer -> view<256xi32>
+  %bytes = buffer.view %data[%base] : buffer -> view<256xi8>
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %end = index.constant 253 : index
+  %mask = scalar.constant 3 : i8
+  scf.for %i = [%c0 to %end step %c1] {
+    %input = view.load %words[%i] : view<256xi32> -> i32
+    %packed = scalar.trunci %input : i32 to i8
+    %result = scalar.xori %packed, %mask : i8
+    view.store %result, %bytes[%i] : i8, view<256xi8>
+  }
+  func.return
+}
+
+check.scenario @compact_windows_values {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %data = check.generate.iota offset(-977) step(7) : tensor<256xi32>
+    check.compare<@compact_windows, @compact_windows_oracle>(%data) : (tensor<256xi32>) -> () {
+      check.expect.bitwise actual(%data) expected(%data) : tensor<256xi32>
+    }
+  }
+  check.return
+}
+
 // Concatenation joins partial register payloads without retaining their padding.
 func.def @partial_concat_values(%input: buffer, %output: buffer) {
   %base = index.constant 0 : offset
@@ -434,225 +696,6 @@ check.scenario @constructed_packet_boundaries {
     check.compare<@construct_packet_lanes, @construct_packet_lanes_oracle>(%input, %output) : (tensor<16xi8>, tensor<200xi8>) -> () {
       check.expect.bitwise actual(%input) expected(%input) : tensor<16xi8>
       check.expect.bitwise actual(%output) expected(%output) : tensor<200xi8>
-    }
-  }
-  check.return
-}
-
-// Each shape carries 264 bytes, crossing both arithmetic packet boundaries and
-// a 64-word register tuple. The four cases cover packed bytes, packed halves,
-// single-word elements, and register pairs without doing floating arithmetic.
-func.def @wide_lane_transposes(%input: buffer, %output: buffer) {
-  %source, %destination = buffer.assume.noalias %input, %output : buffer, buffer
-  %base = index.constant 0 : offset
-  %half_base = index.constant 264 : offset
-  %word_base = index.constant 528 : offset
-  %pair_base = index.constant 792 : offset
-  %bytes = buffer.view %source[%base] : buffer -> view<3x88xi8>
-  %halves = buffer.view %source[%base] : buffer -> view<3x44xbf16>
-  %words = buffer.view %source[%base] : buffer -> view<3x22xf32>
-  %pairs = buffer.view %source[%base] : buffer -> view<3x11xi64>
-  %byte_output = buffer.view %destination[%base] : buffer -> view<88x3xi8>
-  %half_output = buffer.view %destination[%half_base] : buffer -> view<44x3xbf16>
-  %word_output = buffer.view %destination[%word_base] : buffer -> view<22x3xf32>
-  %pair_output = buffer.view %destination[%pair_base] : buffer -> view<11x3xi64>
-  %byte_packet = vector.load %bytes[0, 0] : view<3x88xi8> -> vector<3x88xi8>
-  %half_packet = vector.load %halves[0, 0] : view<3x44xbf16> -> vector<3x44xbf16>
-  %word_packet = vector.load %words[0, 0] : view<3x22xf32> -> vector<3x22xf32>
-  %pair_packet = vector.load %pairs[0, 0] : view<3x11xi64> -> vector<3x11xi64>
-  %byte_transposed = vector.transpose<[1, 0]> %byte_packet : vector<3x88xi8> -> vector<88x3xi8>
-  %half_transposed = vector.transpose<[1, 0]> %half_packet : vector<3x44xbf16> -> vector<44x3xbf16>
-  %word_transposed = vector.transpose<[1, 0]> %word_packet : vector<3x22xf32> -> vector<22x3xf32>
-  %pair_transposed = vector.transpose<[1, 0]> %pair_packet : vector<3x11xi64> -> vector<11x3xi64>
-  vector.store %byte_transposed, %byte_output[0, 0] : vector<88x3xi8>, view<88x3xi8>
-  vector.store %half_transposed, %half_output[0, 0] : vector<44x3xbf16>, view<44x3xbf16>
-  vector.store %word_transposed, %word_output[0, 0] : vector<22x3xf32>, view<22x3xf32>
-  vector.store %pair_transposed, %pair_output[0, 0] : vector<11x3xi64>, view<11x3xi64>
-  func.return
-}
-
-// The oracle copies individual bytes using row/column arithmetic. In
-// particular, the two words in each 64-bit element must retain their order.
-func.def @wide_lane_transposes_oracle(%input: buffer, %output: buffer) {
-  %base = index.constant 0 : offset
-  %begin = index.constant 0 : index
-  %step = index.constant 1 : index
-  %row_count = index.constant 3 : index
-  %kind_count = index.constant 4 : index
-  %row_bytes = index.constant 88 : index
-  %total_bytes = index.constant 264 : index
-  %source = buffer.view %input[%base] : buffer -> view<264xi8>
-  %destination = buffer.view %output[%base] : buffer -> view<1056xi8>
-  scf.for %kind = [%begin to %kind_count step %step] unroll(%kind_count) {
-    %element_bytes = index.shli %step, %kind : index
-    %columns = index.div %row_bytes, %element_bytes : index
-    %output_base = index.mul %kind, %total_bytes : index
-    scf.for %i = [%begin to %total_bytes step %step] {
-      %element = index.div %i, %element_bytes : index
-      %byte = index.rem %i, %element_bytes : index
-      %row = index.rem %element, %row_count : index
-      %column = index.div %element, %row_count : index
-      %source_row = index.mul %row, %columns : index
-      %source_element = index.add %source_row, %column : index
-      %source_base = index.mul %source_element, %element_bytes : index
-      %source_byte = index.add %source_base, %byte : index
-      %output_byte = index.add %output_base, %i : index
-      %value = view.load %source[%source_byte] : view<264xi8> -> i8
-      view.store %value, %destination[%output_byte] : i8, view<1056xi8>
-    }
-  }
-  func.return
-}
-
-check.scenario @wide_lane_transpose_bits {
-  check.trial[4](%trial: index, %entropy: check.entropy) {
-    %seed = check.entropy.read %entropy[%trial] : check.entropy -> i64
-    %input = check.generate.random.uniform seed(%seed) range(-128 to 127) : tensor<264xi8>
-    %storage = check.generate.fill value(91) : tensor<1072xi8>
-    %output = check.tensor.view %storage offset(8) : tensor<1072xi8> -> tensor<1056xi8>
-    check.compare<@wide_lane_transposes, @wide_lane_transposes_oracle>(%input, %output) : (tensor<264xi8>, tensor<1056xi8>) -> () {
-      check.expect.bitwise actual(%input) expected(%input) : tensor<264xi8>
-      check.expect.bitwise actual(%storage) expected(%storage) : tensor<1072xi8>
-    }
-  }
-  check.return
-}
-
-// Dense 256-byte payloads exercise packet-local, paired, and full-width
-// permutations. The address cases retain only 35 or 63 words; bytes outside
-// their logical extents must remain untouched. Address casts round-trip i32
-// payloads independently of the target's address width.
-func.def @matrix_lane_transposes(%input: buffer, %output: buffer) {
-  %source, %destination = buffer.assume.noalias %input, %output : buffer, buffer
-  %base = index.constant 0 : offset
-  %integer_base = index.constant 256 : offset
-  %pair_base = index.constant 512 : offset
-  %offset_base = index.constant 768 : offset
-  %index_base = index.constant 1024 : offset
-  %identity_base = index.constant 1280 : offset
-  %floats = buffer.view %source[%base] : buffer -> view<8x8xf32>
-  %float_output = buffer.view %destination[%base] : buffer -> view<8x8xf32>
-  %float_matrix = vector.load %floats[0, 0] : view<8x8xf32> -> vector<8x8xf32>
-  %float_transposed = vector.transpose<[1, 0]> %float_matrix : vector<8x8xf32> -> vector<8x8xf32>
-  vector.store %float_transposed, %float_output[0, 0] : vector<8x8xf32>, view<8x8xf32>
-
-  %integers = buffer.view %source[%base] : buffer -> view<4x4x4xi32>
-  %integer_output = buffer.view %destination[%integer_base] : buffer -> view<4x4x4xi32>
-  %integer_tiles = vector.load %integers[0, 0, 0] : view<4x4x4xi32> -> vector<4x4x4xi32>
-  %integer_transposed = vector.transpose<[0, 2, 1]> %integer_tiles : vector<4x4x4xi32> -> vector<4x4x4xi32>
-  vector.store %integer_transposed, %integer_output[0, 0, 0] : vector<4x4x4xi32>, view<4x4x4xi32>
-
-  %pairs = buffer.view %source[%base] : buffer -> view<2x2x8xi64>
-  %pair_output = buffer.view %destination[%pair_base] : buffer -> view<2x8x2xi64>
-  %pair_tiles = vector.load %pairs[0, 0, 0] : view<2x2x8xi64> -> vector<2x2x8xi64>
-  %pair_transposed = vector.transpose<[0, 2, 1]> %pair_tiles : vector<2x2x8xi64> -> vector<2x8x2xi64>
-  vector.store %pair_transposed, %pair_output[0, 0, 0] : vector<2x8x2xi64>, view<2x8x2xi64>
-
-  %offset_words = buffer.view %source[%base] : buffer -> view<5x7xi32>
-  %offset_output = buffer.view %destination[%offset_base] : buffer -> view<7x5xi32>
-  %offset_bits = vector.load %offset_words[0, 0] : view<5x7xi32> -> vector<5x7xi32>
-  %offsets = vector.index_cast %offset_bits : vector<5x7xi32> to vector<5x7xoffset>
-  %offset_transposed = vector.transpose<[1, 0]> %offsets : vector<5x7xoffset> -> vector<7x5xoffset>
-  %offset_result = vector.index_cast %offset_transposed : vector<7x5xoffset> to vector<7x5xi32>
-  vector.store %offset_result, %offset_output[0, 0] : vector<7x5xi32>, view<7x5xi32>
-
-  %index_words = buffer.view %source[%base] : buffer -> view<7x9xi32>
-  %index_output = buffer.view %destination[%index_base] : buffer -> view<9x7xi32>
-  %index_bits = vector.load %index_words[0, 0] : view<7x9xi32> -> vector<7x9xi32>
-  %indices = vector.index_cast %index_bits : vector<7x9xi32> to vector<7x9xindex>
-  %index_transposed = vector.transpose<[1, 0]> %indices : vector<7x9xindex> -> vector<9x7xindex>
-  %index_result = vector.index_cast %index_transposed : vector<9x7xindex> to vector<9x7xi32>
-  vector.store %index_result, %index_output[0, 0] : vector<9x7xi32>, view<9x7xi32>
-
-  %identity_words = buffer.view %source[%base] : buffer -> view<1x64xi32>
-  %identity_output = buffer.view %destination[%identity_base] : buffer -> view<64x1xi32>
-  %identity_bits = vector.load %identity_words[0, 0] : view<1x64xi32> -> vector<1x64xi32>
-  %identity_indices = vector.index_cast %identity_bits : vector<1x64xi32> to vector<1x64xindex>
-  %identity_transposed = vector.transpose<[1, 0]> %identity_indices : vector<1x64xindex> -> vector<64x1xindex>
-  %identity_result = vector.index_cast %identity_transposed : vector<64x1xindex> to vector<64x1xi32>
-  vector.store %identity_result, %identity_output[0, 0] : vector<64x1xi32>, view<64x1xi32>
-  func.return
-}
-
-// Flat byte addressing provides an independent oracle for a batch of row-major
-// matrices, including the two ordered words in each 64-bit element.
-func.def inline @transpose_matrix_bytes(%input: buffer, %output: buffer, %output_base: offset, %batch_count: index, %rows: index, %columns: index, %element_bytes: index) {
-  %base = index.constant 0 : offset
-  %begin = index.constant 0 : index
-  %step = index.constant 1 : index
-  %source = buffer.view %input[%base] : buffer -> view<256xi8>
-  %destination = buffer.view %output[%output_base] : buffer -> view<256xi8>
-  %matrix_elements = index.mul %rows, %columns : index
-  %total_elements = index.mul %batch_count, %matrix_elements : index
-  %total_bytes = index.mul %total_elements, %element_bytes : index
-  scf.for %i = [%begin to %total_bytes step %step] {
-    %element = index.div %i, %element_bytes : index
-    %byte = index.rem %i, %element_bytes : index
-    %batch = index.div %element, %matrix_elements : index
-    %lane = index.rem %element, %matrix_elements : index
-    %row = index.rem %lane, %rows : index
-    %column = index.div %lane, %rows : index
-    %source_row = index.mul %row, %columns : index
-    %source_lane = index.add %source_row, %column : index
-    %batch_base = index.mul %batch, %matrix_elements : index
-    %source_element = index.add %batch_base, %source_lane : index
-    %source_base = index.mul %source_element, %element_bytes : index
-    %source_byte = index.add %source_base, %byte : index
-    %value = view.load %source[%source_byte] : view<256xi8> -> i8
-    view.store %value, %destination[%i] : i8, view<256xi8>
-  }
-  func.return
-}
-
-func.def @matrix_lane_transposes_oracle(%input: buffer, %output: buffer) {
-  %base = index.constant 0 : offset
-  %integer_base = index.constant 256 : offset
-  %pair_base = index.constant 512 : offset
-  %offset_base = index.constant 768 : offset
-  %index_base = index.constant 1024 : offset
-  %identity_base = index.constant 1280 : offset
-  %single = index.constant 1 : index
-  %square_side = index.constant 8 : index
-  %integer_batch_count = index.constant 4 : index
-  %integer_side = index.constant 4 : index
-  %pair_batch_count = index.constant 2 : index
-  %pair_rows = index.constant 2 : index
-  %pair_columns = index.constant 8 : index
-  %offset_rows = index.constant 5 : index
-  %offset_columns = index.constant 7 : index
-  %index_rows = index.constant 7 : index
-  %index_columns = index.constant 9 : index
-  %identity_columns = index.constant 64 : index
-  %word_bytes = index.constant 4 : index
-  %pair_bytes = index.constant 8 : index
-  func.call @transpose_matrix_bytes(%input, %output, %base, %single, %square_side, %square_side, %word_bytes) : (buffer, buffer, offset, index, index, index, index)
-  func.call @transpose_matrix_bytes(%input, %output, %integer_base, %integer_batch_count, %integer_side, %integer_side, %word_bytes) : (buffer, buffer, offset, index, index, index, index)
-  func.call @transpose_matrix_bytes(%input, %output, %pair_base, %pair_batch_count, %pair_rows, %pair_columns, %pair_bytes) : (buffer, buffer, offset, index, index, index, index)
-  func.call @transpose_matrix_bytes(%input, %output, %offset_base, %single, %offset_rows, %offset_columns, %word_bytes) : (buffer, buffer, offset, index, index, index, index)
-  func.call @transpose_matrix_bytes(%input, %output, %index_base, %single, %index_rows, %index_columns, %word_bytes) : (buffer, buffer, offset, index, index, index, index)
-  func.call @transpose_matrix_bytes(%input, %output, %identity_base, %single, %single, %identity_columns, %word_bytes) : (buffer, buffer, offset, index, index, index, index)
-  func.return
-}
-
-check.scenario @matrix_lane_transpose_bits {
-  // Distinct NaN payloads must survive movement without canonicalization.
-  check.trial[1](%trial: index, %entropy: check.entropy) {
-    %input = check.generate.iota offset(2143289344) step(1) : tensor<64xi32>
-    %storage = check.generate.fill value(91) : tensor<1552xi8>
-    %output = check.tensor.view %storage offset(8) : tensor<1552xi8> -> tensor<1536xi8>
-    check.compare<@matrix_lane_transposes, @matrix_lane_transposes_oracle>(%input, %output) : (tensor<64xi32>, tensor<1536xi8>) -> () {
-      check.expect.bitwise actual(%input) expected(%input) : tensor<64xi32>
-      check.expect.bitwise actual(%storage) expected(%storage) : tensor<1552xi8>
-    }
-  }
-  check.trial[4](%trial: index, %entropy: check.entropy) {
-    %seed = check.entropy.read %entropy[%trial] : check.entropy -> i64
-    %input = check.generate.random.uniform seed(%seed) range(-128 to 127) : tensor<256xi8>
-    %storage = check.generate.fill value(91) : tensor<1552xi8>
-    %output = check.tensor.view %storage offset(8) : tensor<1552xi8> -> tensor<1536xi8>
-    check.compare<@matrix_lane_transposes, @matrix_lane_transposes_oracle>(%input, %output) : (tensor<256xi8>, tensor<1536xi8>) -> () {
-      check.expect.bitwise actual(%input) expected(%input) : tensor<256xi8>
-      check.expect.bitwise actual(%storage) expected(%storage) : tensor<1552xi8>
     }
   }
   check.return

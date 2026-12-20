@@ -11,6 +11,7 @@
 
 #include <string.h>
 
+#include "iree/base/internal/math.h"
 #include "iree/tokenizer/model/bpe_heap.h"
 #include "iree/tokenizer/model/bpe_state.h"
 #include "iree/tokenizer/vocab/vocab_merge_hash.h"
@@ -23,17 +24,6 @@ static void iree_tokenizer_bpe_model_destroy(
 //===----------------------------------------------------------------------===//
 // BPE Model Allocation
 //===----------------------------------------------------------------------===//
-
-// Byte fallback spellings are model-owned constants; look them up once.
-static void iree_tokenizer_bpe_build_byte_fallback(
-    iree_tokenizer_bpe_model_t* model) {
-  for (int byte_value = 0; byte_value < 256; ++byte_value) {
-    char spelling[8];
-    iree_snprintf(spelling, sizeof(spelling), "<0x%02X>", byte_value);
-    model->byte_fallback_token[byte_value] = iree_tokenizer_vocab_lookup(
-        model->vocab, iree_make_cstring_view(spelling));
-  }
-}
 
 iree_status_t iree_tokenizer_bpe_model_allocate(
     const iree_tokenizer_vocab_t* vocab, iree_tokenizer_bpe_flags_t flags,
@@ -50,41 +40,36 @@ iree_status_t iree_tokenizer_bpe_model_allocate(
   model->allocator = allocator;
   model->vocab = vocab;
   model->flags = flags;
-  iree_tokenizer_bpe_build_byte_fallback(model);
+  if (!iree_any_bit_set(flags, IREE_TOKENIZER_BPE_FLAG_NO_BYTE_FALLBACK)) {
+    iree_tokenizer_vocab_resolve_byte_fallback(vocab,
+                                               model->byte_fallback_token);
+  }
 
   const iree_host_size_t capacity = iree_tokenizer_vocab_capacity(vocab);
   const iree_host_size_t max_length =
       iree_tokenizer_vocab_max_token_length(vocab);
 
-  // Backtracking path capacities.
-  // Segments up to this size use the O(n) backtracking algorithm.
-  // Larger segments use the indexed explicit-symbol heap.
-  // Capped at 4095 so the bitfield (ceil_div(4096, 64) = 64 words) fits in
-  // a single uint64_t dirty mask for O(1) amortized per-segment init.
-  // Spelling lengths are 16-bit. The stack needs at most one slot per byte.
-  model->max_backtrack_segment_bytes =
+  // Backtracking needs at most one token per input byte. A larger word
+  // can reuse the stack across proven boundaries. Each bitfield word
+  // tracks 64 byte positions (including the end of the window). At 4095
+  // bytes a single uint64_t mask still tracks all dirty words.
+  model->backtrack_stack_capacity =
       iree_min(4095, iree_max(2048, max_length * 16));
-  // Bitfield tracks one bit per byte position, including the end position
-  // (positions 0..segment_size inclusive, so segment_size+1 bits needed).
   model->backtrack_bitfield_capacity =
-      iree_host_size_ceil_div(model->max_backtrack_segment_bytes + 1, 64);
+      iree_host_size_ceil_div(model->backtrack_stack_capacity + 1, 64);
 
-  // Word cache: only allocate when the caller has signaled that the
-  // pre-tokenizer produces word-level segments (ENABLE_WORD_CACHE flag).
-  // Long unsplit inputs exceed its key size. The cache exploits Zipf's law
-  // which only applies with sufficient vocabulary diversity (>= 256 tokens).
-  if (iree_any_bit_set(flags, IREE_TOKENIZER_BPE_FLAG_ENABLE_WORD_CACHE) &&
-      capacity >= IREE_TOKENIZER_BPE_CACHE_MIN_VOCAB_SIZE) {
-    model->cache_capacity = IREE_TOKENIZER_BPE_CACHE_CAPACITY;
-  } else {
-    model->cache_capacity = 0;
-  }
-  model->cache_capacity_mask =
-      model->cache_capacity > 0 ? model->cache_capacity - 1 : 0;
+  // Reserve the word cache only for models that split the input into
+  // reusable segments and have at least a byte alphabet's worth of IDs.
+  const bool has_word_cache =
+      iree_any_bit_set(flags, IREE_TOKENIZER_BPE_FLAG_ENABLE_WORD_CACHE) &&
+      capacity >= 256;
 
-  // Pair validation cache: always enabled for the backtracking path.
-  // Memoizes exact boundary validity for both accepted and rejected pairs.
-  model->pair_cache_capacity = IREE_TOKENIZER_BPE_PAIR_CACHE_CAPACITY_DEFAULT;
+  // Include gaps in the ID range. Reserving at least one ID bit keeps both
+  // the ID and the spare bit counts in [1, 31], even with one token.
+  const uint32_t max_id = (uint32_t)iree_max(capacity, 2) - 1;
+  model->id_bit_count =
+      (uint8_t)(32 - iree_math_count_leading_zeros_u32(max_id));
+
   // Compute state size and offsets with overflow-checked math.
   // Memory layout:
   //   [state struct]
@@ -95,16 +80,16 @@ iree_status_t iree_tokenizer_bpe_model_allocate(
   iree_host_size_t state_size = 0;
   iree_status_t status = IREE_STRUCT_LAYOUT(
       sizeof(iree_tokenizer_bpe_state_t), &state_size,
-      IREE_STRUCT_FIELD(model->max_backtrack_segment_bytes,
+      IREE_STRUCT_FIELD(model->backtrack_stack_capacity,
                         iree_tokenizer_bpe_backtrack_entry_t,
                         &model->backtrack_stack_offset),
       IREE_STRUCT_FIELD(model->backtrack_bitfield_capacity, uint64_t,
                         &model->backtrack_bitfield_offset),
-      IREE_STRUCT_FIELD(model->cache_capacity, iree_tokenizer_bpe_cache_entry_t,
-                        &model->cache_offset),
-      IREE_STRUCT_FIELD(model->pair_cache_capacity,
-                        iree_tokenizer_bpe_pair_cache_entry_t,
-                        &model->pair_cache_offset));
+      IREE_STRUCT_FIELD(has_word_cache, iree_tokenizer_bpe_word_cache_t,
+                        has_word_cache ? &model->word_cache_offset : NULL),
+      IREE_STRUCT_FIELD_ALIGNED(
+          iree_tokenizer_bpe_pair_cache_size(model->id_bit_count), uint8_t,
+          iree_alignof(uint64_t), &model->pair_cache_offset));
 
   if (iree_status_is_ok(status)) {
     iree_tokenizer_model_initialize(&model->base,
@@ -197,26 +182,20 @@ static void iree_tokenizer_bpe_state_initialize(
 
   // Mark all bitfield words as dirty so the first backtrack_encode call
   // initializes them to UINT64_MAX (the bitfield storage is uninitialized).
-  state->backtrack.dirty_mask =
+  state->backtrack_dirty_mask =
       (model->backtrack_bitfield_capacity >= 64)
           ? UINT64_MAX
           : ((uint64_t)1 << model->backtrack_bitfield_capacity) - 1;
 
-  // Zero the word cache so key_hash == 0 correctly marks empty slots.
-  if (model->cache_capacity > 0) {
-    memset(iree_tokenizer_bpe_state_cache(state, model), 0,
-           model->cache_capacity * sizeof(iree_tokenizer_bpe_cache_entry_t));
+  iree_tokenizer_bpe_word_cache_t* cache =
+      iree_tokenizer_bpe_state_word_cache(state, model);
+  if (cache) {
+    iree_tokenizer_bpe_word_cache_clear(cache);
   }
 
-  // Initialize pair validation cache: set all entries to empty (0xFF bytes).
-  // token1 = 0xFFFFFFFF can never match a real token ID (bounded by
-  // vocab_capacity), so all entries start as cache misses regardless of the
-  // token2 validity bit.
-  if (model->pair_cache_capacity > 0) {
-    memset(iree_tokenizer_bpe_state_pair_cache(state, model), 0xFF,
-           model->pair_cache_capacity *
-               sizeof(iree_tokenizer_bpe_pair_cache_entry_t));
-  }
+  // Empty for both slot widths. Resets retain these model-specific decisions.
+  memset(iree_tokenizer_bpe_state_pair_cache(state, model), 0xFF,
+         iree_tokenizer_bpe_pair_cache_size(model->id_bit_count));
 
   *out_state = &state->base;
   IREE_TRACE_ZONE_END(z0);
@@ -274,6 +253,6 @@ static const iree_tokenizer_model_vtable_t iree_tokenizer_bpe_model_vtable = {
     .state_encode = iree_tokenizer_bpe_state_encode,
     .state_finalize = iree_tokenizer_bpe_state_finalize,
     .state_has_pending = iree_tokenizer_bpe_state_has_pending,
-    .state_reclaim = iree_tokenizer_bpe_state_reclaim,
     .get_token_string = iree_tokenizer_bpe_get_token_string,
+    .find_split = iree_tokenizer_bpe_find_split,
 };

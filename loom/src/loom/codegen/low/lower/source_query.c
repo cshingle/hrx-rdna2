@@ -383,6 +383,8 @@ iree_status_t loom_low_lower_source_query_environment_initialize(
       .descriptor_set = descriptor_set,
       .schedule_model = context->schedule_model,
       .fact_table = context->fact_table,
+      .subgroup_participation =
+          context->function_analysis.subgroup_participation,
       .storage_access = context->storage_access,
       .value_domain = &context->lowering->value_domain,
       .view_regions = view_regions,
@@ -478,6 +480,8 @@ static iree_status_t loom_low_lower_source_query_contract(
     saved_analysis = context->function_analysis;
     context->function_analysis = (loom_low_lower_function_analysis_t){0};
   }
+  context->function_analysis.subgroup_participation =
+      environment->subgroup_participation;
 
   iree_status_t status = iree_ok_status();
   loom_target_contract_query_environment_t query_environment = *environment;
@@ -638,12 +642,6 @@ static void loom_low_lower_source_query_scope_initialize(
   };
   loom_low_lower_context_scope_diagnostics(&scope->context);
   scope->context.fact_table = options->fact_table;
-  const loom_region_descriptor_t* source_body_descriptor =
-      loom_func_like_body_region_descriptor(module, source_function);
-  if (source_body_descriptor != NULL) {
-    scope->context.lowering->source_callable_exit_kind =
-        source_body_descriptor->terminator;
-  }
   iree_arena_initialize(module->arena.block_pool,
                         &scope->context.analysis_arena);
   loom_storage_access_scope_initialize(module, &scope->context.analysis_arena,

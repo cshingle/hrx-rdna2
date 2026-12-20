@@ -1495,10 +1495,15 @@ static iree_status_t loom_low_lower_function_plan_build(
   }
 
   loom_kernel_synchronization_legality_result_t synchronization_result = {0};
+  loom_control_participation_t subgroup_participation;
   if (iree_status_is_ok(status)) {
     loom_kernel_synchronization_legality_options_t synchronization_options = {
         .storage_access = context->storage_access,
         .fact_table = context->fact_table,
+        .subgroup_participation =
+            loom_region_has_convergent_effects(source_body)
+                ? &subgroup_participation
+                : NULL,
         .value_domain = &context->lowering->value_domain,
         .emitter = context->diagnostic_emitter,
         .phase_name = IREE_SV("source-low"),
@@ -1506,6 +1511,8 @@ static iree_status_t loom_low_lower_function_plan_build(
     status = loom_kernel_synchronization_legality_analyze_function(
         module, source_function, &synchronization_options,
         &context->analysis_arena, &synchronization_result);
+    context->function_analysis.subgroup_participation =
+        synchronization_options.subgroup_participation;
   }
   if (iree_status_is_ok(status)) {
     out_result->error_count += synchronization_result.error_count;
@@ -1648,9 +1655,6 @@ iree_status_t loom_low_lower_plan_function(
           },
       .arena = arena,
   };
-  const loom_region_descriptor_t* source_body_descriptor =
-      loom_func_like_body_region_descriptor(module, source_function);
-  plan->frame.source_callable_exit_kind = source_body_descriptor->terminator;
   loom_low_lower_context_t context = {
       .module = module,
       .source_function = source_function,

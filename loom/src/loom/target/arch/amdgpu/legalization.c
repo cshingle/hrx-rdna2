@@ -119,18 +119,6 @@ static bool loom_amdgpu_subgroup_collective_is_native(
       context, (loom_value_slice_t){.values = &value, .count = 1}, kind);
 }
 
-static bool loom_amdgpu_subgroup_execution_is_uniform(
-    const loom_target_legalization_context_t* context, const loom_op_t* op) {
-  if (context->fact_table == NULL) {
-    return false;
-  }
-  loom_control_uniformity_info_t control_uniformity;
-  loom_control_uniformity_info_initialize(context->module, context->fact_table,
-                                          context->arena, &control_uniformity);
-  return loom_control_uniformity_prove_execution(
-      &control_uniformity, op, LOOM_VALUE_FACT_UNIFORM_SCOPE_SUBGROUP, NULL);
-}
-
 static iree_status_t loom_amdgpu_legalize_subgroup_reduce_reference_lowering(
     const loom_target_legalizer_entry_t* entry,
     loom_target_legalization_context_t* context, loom_op_t* op,
@@ -142,7 +130,7 @@ static iree_status_t loom_amdgpu_legalize_subgroup_reduce_reference_lowering(
       loom_amdgpu_subgroup_reduce_shape_is_native(
           context->module, context->function,
           loom_target_legalization_context_bundle(context), op) &&
-      loom_amdgpu_subgroup_execution_is_uniform(context, op)) {
+      loom_control_participation_is_full(context->subgroup_participation, op)) {
     return iree_ok_status();
   }
   return loom_kernel_target_legalize_subgroup_reduce(entry, context, op,
@@ -160,7 +148,7 @@ static iree_status_t loom_amdgpu_legalize_subgroup_scan_reference_lowering(
       loom_amdgpu_subgroup_scan_shape_is_native(
           context->module, context->function,
           loom_target_legalization_context_bundle(context), op) &&
-      loom_amdgpu_subgroup_execution_is_uniform(context, op)) {
+      loom_control_participation_is_full(context->subgroup_participation, op)) {
     return iree_ok_status();
   }
   return loom_kernel_target_legalize_subgroup_scan(entry, context, op,
@@ -649,6 +637,21 @@ static iree_status_t loom_amdgpu_legalize_vector_table_quantize(
   return iree_ok_status();
 }
 
+// Source-low selects an encoder for each dense FP8 format. Leave the
+// original schema intact when the pair fits the target's carriers, without
+// building a conversion plan here. Wider pairs can use the shared recipe.
+static bool loom_amdgpu_match_vector_fp8_encode(
+    const loom_target_legalizer_entry_t* entry,
+    const loom_target_legalization_context_t* context, const loom_op_t* op) {
+  (void)entry;
+  return op->operand_count == 2 &&
+         loom_scalar_type_set_contains(
+             LOOM_SCALAR_TYPE_SET_8BIT_FLOAT,
+             loom_type_element_type(loom_module_value_type(
+                 context->module, loom_vector_encode_result(op)))) &&
+         loom_target_legalization_op_has_source_vector_carriers(context, op);
+}
+
 static iree_status_t loom_amdgpu_legalize_vector_decode(
     const loom_target_legalizer_entry_t* entry,
     loom_target_legalization_context_t* context, loom_op_t* op,
@@ -657,12 +660,54 @@ static iree_status_t loom_amdgpu_legalize_vector_decode(
   *out_result = (loom_target_legalizer_result_t){
       .action = LOOM_TARGET_LEGALIZER_ACTION_NO_COMMENT,
   };
-  if (loom_amdgpu_vector_decode_can_lower_as_fp8_conversion(
-          context->module, context->fact_table, context->descriptor_set, op)) {
-    *out_result = (loom_target_legalizer_result_t){
-        .action = LOOM_TARGET_LEGALIZER_ACTION_DEFER,
-    };
+  const loom_scalar_type_t carrier = loom_amdgpu_vector_decode_carrier(
+      context->module, context->fact_table, context->descriptor_set, op);
+  if (carrier == LOOM_SCALAR_TYPE_NONE) {
+    return iree_ok_status();
   }
+  const loom_type_t result =
+      loom_module_value_type(context->module, loom_vector_decode_result(op));
+  if (carrier == loom_type_element_type(result)) {
+    out_result->action = LOOM_TARGET_LEGALIZER_ACTION_DEFER;
+    return iree_ok_status();
+  }
+
+  // NVFP4 can produce an exact pair in F16. Ordinary vector casts split
+  // wide F32 intermediates and reuse the target's lossless BF16 pack.
+  loom_rewriter_t* rewriter = context->rewriter;
+  loom_builder_t* builder = &rewriter->builder;
+  loom_builder_set_before(builder, op);
+  const loom_value_id_t checkpoint = loom_rewriter_value_checkpoint(rewriter);
+  const loom_location_id_t location = op->location;
+  const uint32_t count = loom_type_dim_static_size_at(result, 0);
+  const loom_type_t packed =
+      loom_type_shaped_1d(LOOM_TYPE_VECTOR, carrier, count, 0);
+  const loom_type_t wide =
+      loom_type_shaped_1d(LOOM_TYPE_VECTOR, LOOM_SCALAR_TYPE_F32, count, 0);
+  const loom_named_value_t scale = {
+      .name_id = loom_vector_decode_auxiliary_names(op).entries[0].name_id,
+      .value_id = loom_vector_decode_auxiliary(op).values[0],
+  };
+  loom_op_t* decode;
+  IREE_RETURN_IF_ERROR(loom_vector_decode_build(
+      builder, loom_vector_decode_payload(op), loom_vector_decode_schema(op),
+      &scale, 1, packed, location, &decode));
+  loom_op_t* extend;
+  IREE_RETURN_IF_ERROR(loom_vector_extf_build(builder, 0,
+                                              loom_vector_decode_result(decode),
+                                              packed, wide, location, &extend));
+  loom_value_id_t value = loom_vector_extf_result(extend);
+  if (loom_type_element_type(result) == LOOM_SCALAR_TYPE_BF16) {
+    loom_op_t* narrow;
+    IREE_RETURN_IF_ERROR(loom_vector_fptrunc_build(builder, 0, value, wide,
+                                                   result, location, &narrow));
+    value = loom_vector_fptrunc_result(narrow);
+  }
+  IREE_RETURN_IF_ERROR(loom_rewriter_preserve_result_names_on_new_values(
+      rewriter, op, &value, 1, checkpoint));
+  IREE_RETURN_IF_ERROR(
+      loom_rewriter_replace_all_uses_and_erase(rewriter, op, &value, 1));
+  out_result->action = LOOM_TARGET_LEGALIZER_ACTION_REWRITTEN;
   return iree_ok_status();
 }
 
@@ -915,7 +960,7 @@ static const loom_target_legalizer_rule_t kAmdgpuLegalizerRules[] = {
     },
     {
         .root_kind = LOOM_OP_VECTOR_INDEX_CAST,
-        .legalize = loom_vector_legalize_index_cast,
+        .legalize = loom_vector_legalize_unrolled_lanes,
     },
     {
         .root_kind = LOOM_OP_VECTOR_SLICE,
@@ -1011,6 +1056,13 @@ static const loom_target_legalizer_rule_t kAmdgpuLegalizerRules[] = {
     {
         .root_kind = LOOM_OP_VECTOR_DECODE,
         .legalize = loom_amdgpu_legalize_vector_decode,
+    },
+    {
+        .root_kind = LOOM_OP_VECTOR_ENCODE,
+        .first_operand_element_types =
+            LOOM_SCALAR_TYPE_SET_16BIT_FLOAT | LOOM_SCALAR_TYPE_SET_F32,
+        .match = loom_amdgpu_match_vector_fp8_encode,
+        .legalize = loom_amdgpu_retain_native_vector_op,
     },
 };
 

@@ -82,24 +82,23 @@ iree_status_t loom_pipeline_arguments_bind(
     *out_valid = true;
     return iree_ok_status();
   }
-  loom_value_fact_table_t* inputs = NULL;
-  IREE_RETURN_IF_ERROR(
-      iree_arena_allocate(arena, sizeof(*inputs), (void**)&inputs));
-  IREE_RETURN_IF_ERROR(loom_value_fact_table_initialize(inputs, arena, 0));
-  inputs->context.resolve_type_domain =
-      caller_facts->context.resolve_type_domain;
+  loom_value_facts_t* inputs = NULL;
+  if (callee_facts) {
+    IREE_RETURN_IF_ERROR(iree_arena_allocate_array(
+        arena, formal_count, sizeof(*inputs), (void**)&inputs));
+  }
   loom_pipeline_channel_binding_t* channels = NULL;
   loom_pipeline_resource_pool_binding_t* pools = NULL;
   iree_host_size_t channel_capacity = 0, pool_capacity = 0;
   const loom_op_t** literal_captures = NULL;
   for (uint16_t i = 0; i < formal_count; ++i) {
     const loom_type_t type = loom_module_value_type(module, formals[i]);
-    loom_value_facts_t facts;
-    IREE_RETURN_IF_ERROR(loom_value_fact_table_clone_fact_for_type(
-        inputs, caller_facts, module, type,
-        loom_value_fact_table_lookup(caller_facts, actuals.values[i]), &facts));
-    IREE_RETURN_IF_ERROR(
-        loom_value_fact_table_define(inputs, formals[i], facts));
+    const loom_value_facts_t facts =
+        loom_value_fact_table_lookup(caller_facts, actuals.values[i]);
+    if (inputs) {
+      IREE_RETURN_IF_ERROR(loom_value_fact_table_clone_fact_for_type(
+          callee_facts, caller_facts, module, type, facts, &inputs[i]));
+    }
     if (!loom_value_facts_can_materialize_constant(facts, type) &&
         !loom_type_may_reference_values(type)) {
       const loom_value_t* actual = loom_module_value(module, actuals.values[i]);
@@ -162,9 +161,10 @@ iree_status_t loom_pipeline_arguments_bind(
               .value_id = formals[i], .pool_index = parent->pool_index};
     }
   }
-  IREE_RETURN_IF_ERROR(loom_value_fact_table_seed_values(
-      callee_facts,
-      (loom_value_fact_table_view_t){inputs, formals, formal_count}, module));
+  if (inputs) {
+    IREE_RETURN_IF_ERROR(loom_value_fact_table_seed_arguments(
+        callee_facts, formals, inputs, formal_count));
+  }
   if (out_arguments->channel_count > 1) {
     qsort(channels, out_arguments->channel_count, sizeof(*channels),
           loom_pipeline_arguments_compare_channel);

@@ -218,6 +218,33 @@ loom_cc_test(
 )
 
 loom_py_test(
+    name = "sanitizer_test",
+    size = "small",
+    srcs = ["sanitizer_test.py"],
+    args = [
+        "--server=$(rootpath :loom-serve-test-tool)",
+        "--fixture=$(rootpath //loom/src/loom/serve/fixture/embedding:model.json)",
+        "--text=$(rootpath //loom/src/loom/serve/fixture/text:model.json)",
+    ],
+    data = EMBEDDING_SOURCES + TEXT_SOURCES + [":loom-serve-test-tool"],
+    resource_group = GPU_DEVICE_RESOURCE_GROUP,
+    tags = _GPU_TEST_TAGS + [
+        "notsan",
+        "requires-amd-gpu-feedback",
+    ],
+    target_compatible_with = loom_config_compatible_with([
+        "//loom/config/execute:amdgpu_hal",
+    ] + _GPU_REQUIREMENTS) + select({
+        "@platforms//os:linux": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        "//loom/src/loom/serve/server:catalog_test_util",
+        "//loom/src/loom/serve/testing/loom_serve_testing:http",
+    ],
+)
+
+loom_py_test(
     name = "catalog_test",
     size = "medium",
     srcs = ["//loom/src/loom/serve/server:catalog_test.py"],
@@ -874,6 +901,7 @@ loom_cc_test(
 loom_cc_test(
     name = "jit_test",
     srcs = [
+        "elastic_asan_test.cc",
         "//loom/src/loom/runtime/program:jit_module_test.cc",
         "//loom/src/loom/runtime/program:jit_workspace_test.cc",
         "//loom/src/loom/runtime/program:stage_set_test.cc",
@@ -886,10 +914,12 @@ loom_cc_test(
         "//loom/src/loom/runtime/program:testdata/compilation/invalid.loom",
         "//loom/src/loom/runtime/program:testdata/jit/config.loom",
         "//loom/src/loom/runtime/program:testdata/jit/control.loom",
+        "//loom/src/loom/runtime/program:testdata/jit/elastic_bounds.loom",
         "//loom/src/loom/runtime/program:testdata/jit/preparation.loom",
         "//loom/src/loom/runtime/program:testdata/jit/stage.loom",
         "//loom/src/loom/runtime/program:testdata/jit/vm_helpers.loom",
     ],
+    env = {"LOOM_ELASTIC_ASAN_SOURCE": "$(rootpath //loom/src/loom/runtime/program:testdata/jit/elastic_bounds.loom)"},
     resource_group = GPU_DEVICE_RESOURCE_GROUP,
     tags = _GPU_TEST_TAGS,
     target_compatible_with = loom_config_compatible_with([
@@ -901,12 +931,15 @@ loom_cc_test(
         "//loom/binding/c:loomc",
         "//loom/src/loom/runtime/device",
         "//loom/src/loom/runtime/execution",
+        "//loom/src/loom/runtime/parameter:residency",
         "//loom/src/loom/runtime/program:executable_tests",
         "//loom/src/loom/runtime/program:jit",
         "//loom/src/loom/runtime/program:jit_tests",
         "//loom/src/loom/runtime/program:module",
         "//loom/src/loom/runtime/program:preparation",
         "//loom/src/loom/runtime/program:stage_set",
+        "//loom/src/loom/runtime/testing:compiler",
+        "//loom/src/loom/runtime/testing:device",
         "//loom/src/loom/runtime/testing:jit",
         "//loom/src/loom/runtime/testing:jit_module",
         "//loom/src/loom/serve/service/text:stages_tests",

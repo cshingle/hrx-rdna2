@@ -133,6 +133,7 @@ configuration and checkpoint domains. Shared preparation capabilities include:
 | `source_append(source, directory, path)` | Append a shard to that checkpoint's ordered index. |
 | `source_scope(scope)` | Select a model card's named, typed parameter files as one shared checkpoint source. |
 | `parameter(stage, binding, input, source, policy)` | Bind a checkpoint to one policy-local input of a reflected fixed parameter binding. |
+| `host_parameter(stage, binding, input, source, policy)` | Prepare the binding in device-visible host RAM in text, speech, or recognition programs. |
 
 A split checkpoint uses `source` for its first file and `source_append` for
 each additional shard. The files populate one index in declaration order.
@@ -148,9 +149,24 @@ before its parameter placement or activation.
 Each fixed binding declares its policy inputs once, densely from zero. A policy
 can combine independent checkpoints containing the same keys: its `weights`
 imports use those local input ordinals, not model-wide source ordinals. Stages
-naming the same ordered file lists and policy share a resident domain. The
-loader accepts explicit GGUF, safetensors, and other supported parameter files
-without inferring filenames.
+naming the same ordered file lists, policy, and placement share a resident
+domain. The loader accepts explicit GGUF, safetensors, and other supported
+parameter files without inferring filenames.
+
+For example, a mixture-of-experts model can bind dense weights with
+`prepare.parameter` and a separate expert table with `prepare.host_parameter`.
+Both use the same weight policies and command views. All inputs of a binding
+must use the same placement. The model controls which experts to read and
+whether to cache them on the device. On discrete GPUs these reads can cross
+PCIe. On unified memory both placements draw on the same RAM.
+
+The loader checks fixed roots and model storage together before acquiring
+backing. Host parameters share the cached host allocation source used by
+`prepare.host_storage`. Loading fails if the device cannot access that memory.
+Once activated, host parameters stay ready through device weight eviction
+until model retirement. When present, `host_bytes` in the model's parameter
+status counts the requested extents of distinct host roots, excluding aliases
+and native allocation padding. It is separate from elastic device usage.
 
 Weight policies can combine checkpoint ranges with values computed during
 preparation. The import
@@ -396,18 +412,24 @@ separate execution mechanism.
 
 Request preparation can use the `input` capability to encode text and decode
 token spans with the deployment's tokenizer. `encode(text, flags, capacity)`
-returns a zero-padded little-endian I32 ID buffer and live token count. A
-nonnegative capacity limits the number of IDs. With capacity `-1`, it consumes
-the complete input and returns the exact count and an empty ID buffer. Both
-modes apply the same tokenizer flags, including beginning- and end-of-sequence
-framing. `decode(ids, flags, byte_capacity)` consumes
-the complete ID buffer and returns a zero-padded UTF-8 buffer and live byte
-length. An insufficient decoding capacity fails instead of returning partial
-text. Pass only live IDs, excluding encoding padding. Each call starts fresh
-tokenizer state, including leading-space handling. Encoding flags are
-`ADD_SPECIAL_TOKENS = 4` and `NO_SPECIAL_TOKEN_MATCHING = 8`; decoding supports
-`SKIP_SPECIAL_TOKENS = 1`, with zero retaining special tokens. The source owns
-text normalization, sentence boundaries, and capacity admission.
+returns little-endian 32-bit token IDs and a live `count`. A nonnegative
+`capacity` limits the number of IDs. By default, the buffer has exactly
+`capacity` slots. Programs that read only the live IDs can set
+`ALLOW_SHORT_BUFFER = 65536` (bit 16) to accept any length from `count` to
+`capacity` slots. Unused slots are zero in either case. Capacity `-1`
+measures the complete input and returns an empty ID buffer and the exact count.
+
+The storage flag works with both `encode` and `encode_marked`. It can be
+combined with `ADD_SPECIAL_TOKENS = 4` for tokenizer-defined framing and
+`NO_SPECIAL_TOKEN_MATCHING = 8` to encode special-token spellings as ordinary
+text. Measurement applies the same tokenization flags.
+
+`decode(ids, flags, byte_capacity)` consumes the complete ID buffer, so pass
+only the live IDs. It returns a zero-padded UTF-8 buffer and live byte length.
+Insufficient capacity fails without returning partial text.
+`SKIP_SPECIAL_TOKENS = 1` omits special tokens and zero retains them. Each
+call starts fresh tokenizer state, including leading-space handling. The
+source owns text normalization, sentence boundaries, and capacity admission.
 
 ## Trace one finite request end to end
 
@@ -570,9 +592,26 @@ ID buffer, its exact full position count, and the same validated media spans
 it would return with enough room for all IDs.
 
 The source owns framing and validation in both calls. A text-only policy can
-use `input.encode(text, flags, -1)` to measure without retaining IDs. A model
-that checks projected image markers against token IDs can obtain the IDs it
-needs for that check. Authored errors propagate to the client on either call.
+use `input.encode(text, flags, -1)` to measure without retaining IDs.
+
+Chat consumes only the live IDs. For example, `input.encode(text, 65536, 262145)`
+uses `ALLOW_SHORT_BUFFER` to probe a 262,144-token window without reserving
+the whole window for a short prompt. A count of 262,145 still indicates overflow.
+
+For media represented by repeated raw added tokens, use
+`input.encode_marked(text, flags, capacity, markers)`. It returns the same
+IDs and count as `input.encode` and updates a writable table of
+little-endian `u32` triples. Each `(tag, byte_offset, byte_length)` selects a
+nonempty range in the framed text. Ranges are ordered and disjoint. After
+encoding, `(tag, token_offset, token_count)` locates the corresponding
+whole tokens. For example, an image policy can use the projection index as
+the tag and check the returned count against the number of image features.
+Identical text outside the selected range receives no projection.
+
+A range has count zero if it crosses an ordinary token, mixes raw token IDs
+or widths, or falls partly or wholly outside the emitted prefix. Capacity
+`-1` resolves the ranges during measurement without keeping the IDs.
+Authored errors propagate to the client on either call.
 
 Cold image preparation selects stages and parameter domains for default geometry.
 Warm source receives the requested height and width alongside prompt, seed, and

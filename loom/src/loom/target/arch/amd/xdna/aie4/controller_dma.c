@@ -87,6 +87,12 @@ static uint32_t loom_aie4_slot_address(const loom_aie4_endpoint_t* endpoint) {
          endpoint->slot * loom_aie4_slot_stride(endpoint);
 }
 
+enum {
+  AIE4_SHIM_BURST = 3u << 24,
+  // A dynamic wrap adds a register write and a masked burst write.
+  AIE4_WRITE_WRAP_BYTES = 12 + 16,
+};
+
 static void loom_aie4_descriptor(loom_aie4_controller_t* job,
                                  loom_aie4_chain_t* chain,
                                  const loom_aie4_transfer_t* transfer,
@@ -105,16 +111,18 @@ static void loom_aie4_descriptor(loom_aie4_controller_t* job,
   const uint32_t words = length / 4;
   switch (tile->kind) {
     case LOOM_XDNA_TILE_KIND_SHIM_NOC: {
-      const uint32_t count = fifo && fifo->index.segments
-                                 ? fifo->index.segments
+      const loom_aie4_shim_index_t* selection =
+          fifo ? &fifo->index : transfer->selection;
+      const uint32_t count = selection && selection->segments
+                                 ? selection->segments
                                  : 1u + transfer->followers;
       for (uint32_t i = 0; i < count; ++i) {
         const uint32_t address = destination + AIE4_COLUMN_BD_BYTES * i;
         const uint32_t offset = chain->offset;
-        if (fifo && fifo->index.offset_address) {
+        if (selection && selection->offset_address) {
           loom_aie4_apply_offset(
               &job->page, offset,
-              fifo->index.offset_address + i * fifo->index.offset_stride);
+              selection->offset_address + i * selection->offset_stride);
         }
         uint8_t* bd = loom_aie4_next_image(chain, address, 9 * 4);
         // An indexed stream repeats the same traversal with offsets
@@ -127,7 +135,9 @@ static void loom_aie4_descriptor(loom_aie4_controller_t* job,
         iree_unaligned_store_le_u32(bd + 8,
                                     piece_words * shim->records_per_issue);
         iree_unaligned_store_le_u32(
-            bd + 12, (3u << 24) | (shim->wraps[1] << 12) | shim->wraps[2]);
+            bd + 12, AIE4_SHIM_BURST |
+                         (shim->wraps[1] << LOOM_AIE4_SHIM_WRAP_BITS) |
+                         shim->wraps[2]);
         iree_unaligned_store_le_u32(bd + 16, shim->wraps[0] << 19);
         const uint32_t next =
             i + 1 < count ? (1u << 26) | ((endpoint->slot + i + 1) << 27) : 0;
@@ -221,10 +231,58 @@ static void loom_aie4_wait_idle(loom_aie4_controller_t* job,
                    endpoint->base + endpoint->engine.status, 0x01f8003c, 0);
 }
 
+// Read a word count into controller register zero and forward it to
+// installed descriptors. The length follows a 32-bit column address or
+// a 57-bit external address.
+static void loom_aie4_read_length(loom_aie4_controller_t* job,
+                                  uint32_t address) {
+  loom_aie4_word(&job->page, AIE4_READ32);
+  loom_aie4_word(&job->page, address);
+}
+
+static void loom_aie4_write_count(loom_aie4_controller_t* job,
+                                  uint32_t address) {
+  loom_aie4_word(&job->page, AIE4_WRITE32_D);
+  loom_aie4_word(&job->page, address);
+  loom_aie4_word(&job->page, 0);
+}
+
+static bool loom_aie4_updates_wrap(const loom_aie4_transfer_t* transfer,
+                                   uint32_t side) {
+  return transfer->shim.wraps[0] &&
+         transfer->endpoints[side].facts->kind == LOOM_XDNA_TILE_KIND_SHIM_NOC;
+}
+
+static void loom_aie4_write_length(loom_aie4_controller_t* job,
+                                   const loom_aie4_transfer_t* transfer,
+                                   uint32_t side, uint32_t slot) {
+  const loom_aie4_endpoint_t* endpoint = &transfer->endpoints[side];
+  const uint32_t base =
+      loom_aie4_slot_address(endpoint) + slot * AIE4_COLUMN_BD_BYTES;
+  const uint32_t offset =
+      endpoint->facts->kind == LOOM_XDNA_TILE_KIND_MEMORY ? 4 : 8;
+  loom_aie4_write_count(job, base + offset);
+  if (loom_aie4_updates_wrap(transfer, side)) {
+    // The count encodes the two wrap fields. Restore the burst setting
+    // that shares their word before queuing the installed descriptor.
+    loom_aie4_write_count(job, base + 12);
+    loom_aie4_masked(&job->page, AIE4_MASK_WRITE32, base + 12, AIE4_SHIM_BURST,
+                     AIE4_SHIM_BURST);
+  }
+}
+
 void loom_aie4_add_transfer(loom_aie4_transfer_batch_t* batch, uint32_t index,
                             const loom_aie4_transfer_t* transfer) {
   batch->members |= UINT32_C(1) << index;
   batch->followers += transfer->followers;
+  if (transfer->selection) {
+    // Relocate one displacement, then shorten both ends of the transfer.
+    batch->task_bytes += 12;
+    if (transfer->selection->words_address) {
+      batch->task_bytes +=
+          8 + 2 * 12 + (transfer->shim.wraps[0] ? AIE4_WRITE_WRAP_BYTES : 0);
+    }
+  }
   for (uint32_t side = 0; side < 2; ++side) {
     batch->task_bytes += loom_aie4_task_bytes(&transfer->endpoints[side]);
     batch->image_bytes += loom_aie4_slot_stride(&transfer->endpoints[side]);
@@ -270,6 +328,11 @@ iree_status_t loom_aie4_issue_transfers(loom_aie4_controller_t* job,
   for (uint32_t mask = batch->members; mask; mask &= mask - 1) {
     const loom_aie4_transfer_t* transfer =
         &window[iree_math_count_trailing_zeros_u32(mask)];
+    if (transfer->selection && transfer->selection->words_address) {
+      loom_aie4_read_length(job, transfer->selection->words_address);
+      loom_aie4_write_length(job, transfer, 0, 0);
+      loom_aie4_write_length(job, transfer, 1, 0);
+    }
     loom_aie4_queue_tasks(job, &transfer->endpoints[1]);
     loom_aie4_queue_tasks(job, &transfer->endpoints[0]);
   }
@@ -313,19 +376,13 @@ static iree_status_t loom_aie4_start_relay(loom_aie4_controller_t* job,
 }
 
 // The offset instructions patch the input to the controller DMA. Lengths
-// instead update the installed shim registers, before queuing the head.
+// instead update the installed shim or column registers before the head runs.
 static void loom_aie4_apply_lengths(loom_aie4_controller_t* job,
                                     const loom_aie4_fifo_t* fifo) {
-  const uint32_t head =
-      loom_aie4_slot_address(&fifo->transfer.endpoints[!fifo->ingress]);
   for (uint32_t i = 0; i < fifo->index.segments; ++i) {
-    // Copy one SRAM word through the controller's register 0.
-    loom_aie4_word(&job->page, AIE4_READ32);
-    loom_aie4_word(&job->page,
-                   fifo->index.words_address + i * fifo->index.words_stride);
-    loom_aie4_word(&job->page, AIE4_WRITE32_D);
-    loom_aie4_word(&job->page, head + i * AIE4_COLUMN_BD_BYTES + 8);
-    loom_aie4_word(&job->page, 0);
+    loom_aie4_read_length(
+        job, fifo->index.words_address + i * fifo->index.words_stride);
+    loom_aie4_write_length(job, &fifo->transfer, !fifo->ingress, i);
   }
 }
 
@@ -374,8 +431,8 @@ typedef struct loom_aie4_fifo_batch_t {
   uint32_t column_slots;
   // Resident displacements applied before installation.
   uint32_t patches;
-  // Resident lengths written after installation.
-  uint32_t lengths;
+  // Controller bytes to read and install live lengths and wraps.
+  uint32_t length_bytes;
 } loom_aie4_fifo_batch_t;
 
 static uint32_t loom_aie4_batch_fifos(const loom_aie4_fifos_t* fifos,
@@ -402,12 +459,16 @@ static uint32_t loom_aie4_batch_fifos(const loom_aie4_fifos_t* fifos,
         ((plan->endpoints[0] & bit) && fifo->rings[0].capacity) +
         ((plan->endpoints[1] & bit) && fifo->rings[1].capacity);
     batch.column_slots += slots;
-    if (slots && fifo->index.offset_address) {
+    if (slots && fifo->index.offset_address &&
+        fifo->transfer.endpoints[!fifo->ingress].facts->kind ==
+            LOOM_XDNA_TILE_KIND_SHIM_NOC) {
       batch.patches += slots;
     }
     if (slots && fifo->index.words_address) {
       batch.variable |= bit;
-      batch.lengths += slots;
+      const bool wrap = loom_aie4_updates_wrap(&fifo->transfer, !fifo->ingress);
+      batch.length_bytes +=
+          slots * (8 + 12 + (wrap ? AIE4_WRITE_WRAP_BYTES : 0));
     }
   }
   if (batch.members) {
@@ -459,13 +520,12 @@ iree_status_t loom_aie4_prepare_fifos(
     // enable per descriptor and one APPLY_OFFSET_SRAM per patch.
     uint32_t text = 4 + 24 * core_slots + 12 * (count + patches);
     uint32_t data = count * AIE4_UC_DMA_BD_BYTES + images;
-    // Each length is a READ32/WRITE32_D pair (20 bytes). Interleave them
-    // with the next copy, while all receiving DMA queues are still idle.
+    // Update lengths during the next copy, before enabling any queue.
     if (b) {
-      text += 20 * batches[b - 1].lengths;
+      text += batches[b - 1].length_bytes;
     }
     if (last) {
-      text += 20 * batch->lengths;
+      text += batch->length_bytes;
     }
     const bool install = offset < program_bytes;
     uint32_t length = 0;

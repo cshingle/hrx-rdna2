@@ -23,8 +23,10 @@
 #include "loom/ops/vector/transpose.h"
 #include "loom/transforms/vector/bitstream_packet_legalization.h"
 #include "loom/transforms/vector/bitwise_legalization.h"
+#include "loom/transforms/vector/block_scaled_legalization.h"
 #include "loom/transforms/vector/cast_packet_legalization.h"
 #include "loom/transforms/vector/combine_patterns.h"
+#include "loom/transforms/vector/float8_legalization.h"
 #include "loom/transforms/vector/integer_arithmetic_legalization.h"
 #include "loom/transforms/vector/memory_legalization.h"
 #include "loom/transforms/vector/packet_insert_legalization.h"
@@ -165,20 +167,12 @@ static iree_status_t loom_vector_legalize_descriptor(
                                             out_result);
 }
 
-iree_status_t loom_vector_legalize_bounded_lanes(
+static iree_status_t loom_vector_legalize_lanes(
     uint32_t max_unrolled_lanes, loom_target_legalization_context_t* context,
     loom_op_t* op, loom_target_legalizer_result_t* out_result) {
   *out_result = (loom_target_legalizer_result_t){
       .action = LOOM_TARGET_LEGALIZER_ACTION_NO_COMMENT,
   };
-  // Keep lane programs compact while target rewrites and source cleanup can
-  // share their operands. Native packet selection retains first claim before
-  // complete legalization expands the remaining unsupported operations.
-  if (context->mode != LOOM_TARGET_LEGALIZATION_MODE_FINAL &&
-      context->policy != LOOM_TARGET_LEGALIZATION_POLICY_REFERENCE_ONLY) {
-    out_result->action = LOOM_TARGET_LEGALIZER_ACTION_DEFER;
-    return iree_ok_status();
-  }
   // Lane programs may eliminate transient aggregates with no target carrier.
   // The callable boundary still needs a complete representation.
   if (context->source_function_has_unsupported_vector_carrier) {
@@ -188,11 +182,46 @@ iree_status_t loom_vector_legalize_bounded_lanes(
   IREE_RETURN_IF_ERROR(loom_vector_descriptor_to_scalar_bounded_rewrite_op(
       context->pass, context->rewriter, op, max_unrolled_lanes, &rewritten));
   if (rewritten) {
-    *out_result = (loom_target_legalizer_result_t){
-        .action = LOOM_TARGET_LEGALIZER_ACTION_REWRITTEN,
-    };
+    out_result->action = LOOM_TARGET_LEGALIZER_ACTION_REWRITTEN;
   }
   return iree_ok_status();
+}
+
+iree_status_t loom_vector_legalize_bounded_lanes(
+    uint32_t max_unrolled_lanes, loom_target_legalization_context_t* context,
+    loom_op_t* op, loom_target_legalizer_result_t* out_result) {
+  // Keep lane programs compact while target rewrites and source cleanup can
+  // share their operands. Native packet selection retains first claim before
+  // complete legalization expands the remaining unsupported operations.
+  if (context->mode != LOOM_TARGET_LEGALIZATION_MODE_FINAL &&
+      context->policy != LOOM_TARGET_LEGALIZATION_POLICY_REFERENCE_ONLY) {
+    *out_result = (loom_target_legalizer_result_t){
+        .action = LOOM_TARGET_LEGALIZER_ACTION_DEFER,
+    };
+    return iree_ok_status();
+  }
+  return loom_vector_legalize_lanes(max_unrolled_lanes, context, op,
+                                    out_result);
+}
+
+iree_status_t loom_vector_legalize_unrolled_lanes(
+    const loom_target_legalizer_entry_t* entry,
+    loom_target_legalization_context_t* context, loom_op_t* op,
+    loom_target_legalizer_result_t* out_result) {
+  return loom_vector_legalize_lanes(UINT32_MAX, context, op, out_result);
+}
+
+bool loom_vector_match_stored_lane(
+    const loom_target_legalizer_entry_t* entry,
+    const loom_target_legalization_context_t* context, const loom_op_t* op) {
+  const loom_value_t* result =
+      loom_module_value(context->module, loom_op_const_results(op)[0]);
+  if (loom_type_rank(result->type) != 1 ||
+      loom_type_dim(result->type, 0) != loom_dim_pack_static(1)) {
+    return false;
+  }
+  const loom_use_t* use = loom_value_single_use(result);
+  return use && loom_vector_store_isa(loom_use_user_op(*use));
 }
 
 static iree_status_t loom_vector_legalize_bitstream(
@@ -249,29 +278,6 @@ static iree_status_t loom_vector_legalize_bitstream(
     IREE_RETURN_IF_ERROR(loom_vector_descriptor_to_scalar_rewrite_op(
         context->pass, context->rewriter, op, &rewritten));
   }
-  if (rewritten) {
-    out_result->action = LOOM_TARGET_LEGALIZER_ACTION_REWRITTEN;
-  }
-  return iree_ok_status();
-}
-
-iree_status_t loom_vector_legalize_index_cast(
-    const loom_target_legalizer_entry_t* entry,
-    loom_target_legalization_context_t* context, loom_op_t* op,
-    loom_target_legalizer_result_t* out_result) {
-  (void)entry;
-  *out_result = (loom_target_legalizer_result_t){
-      .action = LOOM_TARGET_LEGALIZER_ACTION_NO_COMMENT,
-  };
-  if (!loom_vector_index_cast_isa(op)) {
-    return iree_ok_status();
-  }
-  if (context->source_function_has_unsupported_vector_carrier) {
-    return iree_ok_status();
-  }
-  bool rewritten = false;
-  IREE_RETURN_IF_ERROR(loom_vector_descriptor_to_scalar_rewrite_op(
-      context->pass, context->rewriter, op, &rewritten));
   if (rewritten) {
     out_result->action = LOOM_TARGET_LEGALIZER_ACTION_REWRITTEN;
   }
@@ -384,7 +390,8 @@ static iree_status_t loom_vector_legalize_cast(
     }
   }
   return loom_vector_index_cast_isa(op)
-             ? loom_vector_legalize_index_cast(entry, context, op, out_result)
+             ? loom_vector_legalize_unrolled_lanes(entry, context, op,
+                                                   out_result)
              : loom_vector_legalize_descriptor(entry, context, op, out_result);
 }
 
@@ -1064,9 +1071,8 @@ static iree_status_t loom_vector_legalize_extract(
   IREE_RETURN_IF_ERROR(
       loom_vector_project_regular_partition(op, context->rewriter, &rewritten));
   if (!rewritten && context->vector_packet_policy != NULL &&
-      !iree_any_bit_set(
-          context->vector_packet_policy->flags,
-          LOOM_TARGET_VECTOR_PACKET_POLICY_FLAG_SCALAR_MEMORY_FOR_COMPUTE) &&
+      !loom_vector_packet_retains_compute_width(
+          context->vector_packet_policy) &&
       !context->source_function_has_unsupported_vector_carrier) {
     const loom_value_id_t source = loom_vector_extract_source(op);
     const loom_value_t* source_value =
@@ -2074,6 +2080,23 @@ static const loom_target_legalizer_rule_t kVectorLegalizerRules[] = {
     {
         .root_kind = LOOM_OP_VECTOR_DOT4F8,
         .legalize = loom_vector_legalize_descriptor,
+    },
+    {
+        .root_kind = LOOM_OP_VECTOR_ENCODE,
+        .first_operand_element_types =
+            LOOM_SCALAR_TYPE_SET_16BIT_FLOAT | LOOM_SCALAR_TYPE_SET_F32,
+        .legalize = loom_vector_legalize_float8,
+    },
+    {
+        .root_kind = LOOM_OP_VECTOR_DECODE,
+        .first_operand_element_types = LOOM_SCALAR_TYPE_SET_8BIT_FLOAT,
+        .legalize = loom_vector_legalize_float8,
+    },
+    {
+        .root_kind = LOOM_OP_VECTOR_DECODE,
+        .first_operand_element_types = LOOM_SCALAR_TYPE_SET_INTEGER_PAYLOAD |
+                                       LOOM_SCALAR_TYPE_SET_8BIT_FLOAT,
+        .legalize = loom_vector_legalize_block_scaled_decode,
     },
     {
         .root_kind = LOOM_OP_VECTOR_DECODE,

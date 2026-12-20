@@ -6,6 +6,8 @@
 
 #include "iree/tokenizer/format/huggingface/segmenter_json.h"
 
+#include <string.h>
+
 #include "iree/base/internal/json.h"
 #include "iree/base/internal/unicode.h"
 #include "iree/tokenizer/format/huggingface/metaspace_json.h"
@@ -22,6 +24,19 @@ static iree_status_t iree_tokenizer_parse_pre_tokenizer(
     const iree_tokenizer_huggingface_reader_t* reader,
     iree_tokenizer_huggingface_pre_tokenizer_info_t* info,
     iree_tokenizer_segmenter_t** out_segmenter);
+
+// Takes ownership of a freshly compiled table, including on failure.
+static iree_status_t iree_tokenizer_take_split_tables(
+    iree_tokenizer_regex_dfa_t dfa, uint8_t* storage,
+    iree_tokenizer_regex_split_behavior_t behavior, bool invert,
+    iree_allocator_t allocator, iree_tokenizer_segmenter_t** out_segmenter) {
+  iree_status_t status = iree_tokenizer_segmenter_split_allocate(
+      dfa, storage, behavior, invert, allocator, out_segmenter);
+  if (!iree_status_is_ok(status)) {
+    iree_allocator_free(allocator, storage);
+  }
+  return status;
+}
 
 //===----------------------------------------------------------------------===//
 // ByteLevel Pre-Tokenizer
@@ -112,16 +127,9 @@ static iree_status_t iree_tokenizer_parse_byte_level_pre_tokenizer(
         compile_error.position, compile_error.message);
   }
 
-  // Create a Split segmenter with ISOLATED behavior (GPT-2 default).
-  status = iree_tokenizer_segmenter_split_allocate(
+  return iree_tokenizer_take_split_tables(
       dfa, dfa_data, IREE_TOKENIZER_UTIL_REGEX_SPLIT_ISOLATED,
       /*invert=*/false, allocator, out_segmenter);
-  if (!iree_status_is_ok(status)) {
-    iree_allocator_free(allocator, dfa_data);
-    return status;
-  }
-
-  return iree_ok_status();
 }
 
 //===----------------------------------------------------------------------===//
@@ -201,14 +209,12 @@ static iree_status_t iree_tokenizer_parse_split_pre_tokenizer(
   if (!source.is_regex) {
     // Canonical Metaspace separates rewriting from cutting at one marker.
     // An equivalent literal Split can reuse the same small segmenter.
-    if (!invert &&
+    uint32_t marker;
+    if (!invert && pattern.size &&
         behavior == IREE_TOKENIZER_UTIL_REGEX_SPLIT_MERGED_WITH_NEXT &&
-        pattern.size ==
-            iree_unicode_utf8_sequence_length((uint8_t)pattern.data[0]) &&
-        iree_unicode_utf8_is_valid_sequence((const uint8_t*)pattern.data,
-                                            pattern.size)) {
-      iree_host_size_t position = 0;
-      uint32_t marker = iree_unicode_utf8_decode(pattern, &position);
+        iree_unicode_utf8_decode_sequence((const uint8_t*)pattern.data,
+                                          pattern.size,
+                                          &marker) == pattern.size) {
       return iree_tokenizer_segmenter_metaspace_allocate(
           marker, /*split_enabled=*/true, allocator, out_segmenter);
     }
@@ -228,13 +234,8 @@ static iree_status_t iree_tokenizer_parse_split_pre_tokenizer(
         compile_error.position, compile_error.message);
   }
 
-  // Create the Split segmenter. On failure, free DFA data.
-  status = iree_tokenizer_segmenter_split_allocate(
-      dfa, dfa_data, behavior, invert, allocator, out_segmenter);
-  if (!iree_status_is_ok(status)) {
-    iree_allocator_free(allocator, dfa_data);
-  }
-  return status;
+  return iree_tokenizer_take_split_tables(dfa, dfa_data, behavior, invert,
+                                          allocator, out_segmenter);
 }
 
 //===----------------------------------------------------------------------===//
@@ -283,6 +284,56 @@ static iree_status_t iree_tokenizer_parse_punctuation_pre_tokenizer(
 //===----------------------------------------------------------------------===//
 // Sequence Pre-Tokenizer
 //===----------------------------------------------------------------------===//
+
+// Plan a run of isolated splits before computing the per-stream layout.
+// A literal or a different delimiter policy ends the run. Keep each pair
+// in the caller's cleanup list until its replacement owns the new tables.
+static iree_status_t iree_tokenizer_try_combine_splits(
+    iree_tokenizer_segmenter_t** children, iree_host_size_t* child_count,
+    iree_allocator_t allocator) {
+  iree_status_t status = iree_ok_status();
+  for (iree_host_size_t i = 0; i + 1 < *child_count;) {
+    const iree_tokenizer_regex_dfa_t*
+        patterns[IREE_TOKENIZER_SEGMENTER_SEQUENCE_MAX_DEPTH];
+    iree_host_size_t count = 0;
+    while (i + count < *child_count) {
+      patterns[count] =
+          iree_tokenizer_segmenter_split_isolated_dfa(children[i + count]);
+      if (!patterns[count]) {
+        break;
+      }
+      ++count;
+    }
+
+    iree_host_size_t partner = 0;
+    iree_tokenizer_regex_dfa_t dfa;
+    uint8_t* storage = NULL;
+    status = iree_tokenizer_regex_try_combine_isolated(
+        patterns, count, allocator, &partner, &dfa, &storage);
+    if (!iree_status_is_ok(status)) {
+      break;
+    }
+    if (!partner) {
+      ++i;
+      continue;
+    }
+
+    iree_tokenizer_segmenter_t* combined = NULL;
+    status = iree_tokenizer_take_split_tables(
+        dfa, storage, IREE_TOKENIZER_UTIL_REGEX_SPLIT_ISOLATED,
+        /*invert=*/false, allocator, &combined);
+    if (!iree_status_is_ok(status)) {
+      break;
+    }
+    iree_tokenizer_segmenter_free(children[i]);
+    iree_tokenizer_segmenter_free(children[i + partner]);
+    children[i + partner] = combined;
+    --*child_count;
+    memmove(children + i, children + i + 1,
+            (*child_count - i) * sizeof(*children));
+  }
+  return status;
+}
 
 // Parses a Sequence pre_tokenizer that chains multiple child pre-tokenizers.
 // JSON structure:
@@ -373,6 +424,10 @@ static iree_status_t iree_tokenizer_parse_sequence_pre_tokenizer(
     if (iree_status_is_ok(status) && child) {
       children[child_count++] = child;
     }
+  }
+  if (iree_status_is_ok(status) && child_count > 1) {
+    status =
+        iree_tokenizer_try_combine_splits(children, &child_count, allocator);
   }
 
   // If only one non-NULL child, return it directly (no sequence wrapper).

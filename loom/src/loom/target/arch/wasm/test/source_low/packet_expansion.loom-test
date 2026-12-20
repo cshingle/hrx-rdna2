@@ -216,10 +216,10 @@ func.def @streamed_composition(%input: buffer, %output: buffer) {
 
 // ====
 
-// RUN: pass target=wasm:simd128 target-legalize{mode=eager},canonicalize,dce
+// RUN: with-checks pass target=wasm:simd128 target-legalize{mode=eager},canonicalize,dce
 
-// A shifted store cannot stream. Its 33 packets each need a selection from
-// the FMA result. Keep the native negation until that result is available.
+// A shifted store cannot stream. Each of its 33 output packets owns a
+// complete FMA and negation, even when the joined graph exceeds the budget.
 func.def @overlapping_composition(%storage: buffer) {
   %base = index.constant 0 : offset
   %words = buffer.view %storage[%base] : buffer -> view<133xf32>
@@ -229,6 +229,10 @@ func.def @overlapping_composition(%storage: buffer) {
   vector.store %neg, %words[1] : vector<132xf32>, view<133xf32>
   func.return
 }
+
+// ----
+CHECK-COUNT-33: * = vector.fmaf * : vector<4xf32>
+CHECK-COUNT-33: vector.store *, %words[*] : vector<4xf32>, view<133xf32>
 
 // ====
 
@@ -258,8 +262,8 @@ func.def @select_last_packet(%input: buffer, %a: i64, %b: i64) -> (i64, i64) {
   %52 = vector.cmpf oeq, %147, %147 : vector<4xf32> -> vector<4xi1>
   %55 = vector.splat %a : vector<2xi64>
   %56 = vector.splat %b : vector<2xi64>
-  %171 = vector.slice %52[0] : vector<4xi1> -> vector<2xi1>
-  %127 = vector.select %171, %55, %56 : vector<2xi64>
+  %170 = vector.slice %52[0] : vector<4xi1> -> vector<2xi1>
+  %127 = vector.select %170, %55, %56 : vector<2xi64>
   %first = vector.extract %127[0] : vector<2xi64> -> i64
   %second = vector.extract %127[1] : vector<2xi64> -> i64
   func.return %first, %second : i64, i64

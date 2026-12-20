@@ -147,16 +147,15 @@ typedef enum loom_target_vector_packet_policy_flag_bits_e {
   // Selects fact-bounded dynamic windows directly from retained SSA packet
   // snapshots instead of reifying those snapshots in private memory.
   LOOM_TARGET_VECTOR_PACKET_POLICY_FLAG_DYNAMIC_SNAPSHOT_SELECTION = 1u << 3,
-  // Preserves native computation widths when loads and stores must expand
-  // into scalar transfers. Pure memory graphs use packets only when their
-  // projected accesses have native transfer rules.
-  LOOM_TARGET_VECTOR_PACKET_POLICY_FLAG_SCALAR_MEMORY_FOR_COMPUTE = 1u << 4,
+  // Keeps elementwise graphs in native carriers even if individual operations
+  // need composition or narrower transfers. Shaped transfers preserve their
+  // graph until view linearization exposes the contiguous lane intervals.
+  LOOM_TARGET_VECTOR_PACKET_POLICY_FLAG_RETAIN_COMPUTE_WIDTH = 1u << 4,
   // Keeps packet snapshots in SSA. Rewrites that require temporary private
   // storage remain with their target fallback instead.
   LOOM_TARGET_VECTOR_PACKET_POLICY_FLAG_NO_PRIVATE_STAGING = 1u << 5,
-  // Clones decomposable packet operations only when the projected operation
-  // has a native target contract. Targets with later packet legalization can
-  // leave this unset and consume the cloned operation there.
+  // Requires a projected contract for replay. RETAIN_COMPUTE_WIDTH also
+  // admits lane programs whose individual packets need further legalization.
   LOOM_TARGET_VECTOR_PACKET_POLICY_FLAG_REPLAY_REQUIRES_CONTRACT = 1u << 6,
   // Uses scalar elements as the final boundary components when the target has
   // no vector carrier. This affects callable and control-flow projection only;
@@ -165,12 +164,22 @@ typedef enum loom_target_vector_packet_policy_flag_bits_e {
   // Keep statically lowerable bitcast stores in one scheduling region so the
   // target can overlap independent memory operations across packets.
   LOOM_TARGET_VECTOR_PACKET_POLICY_FLAG_STATIC_BITCAST_STORES = 1u << 8,
+  // Native lane counts are descending powers of two. Static components can
+  // cover a partial packet with smaller admitted powers of two.
+  LOOM_TARGET_VECTOR_PACKET_POLICY_FLAG_POWER_OF_TWO_COMPONENTS = 1u << 9,
+  // A native packet can join and split two half-width dense, unaligned
+  // windows. A closed pointwise expression may duplicate the common lanes.
+  LOOM_TARGET_VECTOR_PACKET_POLICY_FLAG_OVERLAPPING_WINDOWS = 1u << 10,
+  // Overlap native reads in bounded groups. When all inputs and the
+  // result cannot stay live together, let the store retire one group at
+  // a time. Keep a unary read in flight within its group.
+  LOOM_TARGET_VECTOR_PACKET_POLICY_FLAG_GROUP_NATIVE_READS = 1u << 11,
 } loom_target_vector_packet_policy_flag_bits_t;
 typedef uint16_t loom_target_vector_packet_policy_flags_t;
 
 typedef struct loom_target_vector_packet_policy_t {
   // Native packet widths in bits used by structural memory and carrier
-  // legalization. Widths are byte-aligned powers of two.
+  // legalization. Widths are byte-aligned powers of two, widest first.
   const uint16_t* native_bit_counts;
   // Logical lane counts for decomposable components, widest first.
   const uint16_t* native_lane_counts;
@@ -187,6 +196,27 @@ typedef struct loom_target_vector_packet_policy_t {
   // imposes no extra bound. A wider matrix carrier may still support native
   // computation and whole-value transfers.
   uint16_t maximum_indexed_bit_count;
+  // Shared register capacity for simultaneously captured native packets.
+  // Zero leaves capture placement to the component expansion budget.
+  uint8_t packet_register_count;
+  // Allocation units in one ordinary carrier for pressure estimation.
+  // Zero delegates physical placement to the emitted program's consumer.
+  uint8_t vector_register_units;
+  // Descriptor class of the units, when |vector_register_units| is nonzero.
+  uint16_t vector_register_class;
+  // Addressable carriers for values up to half width. Zero uses the full
+  // bank. Restricted instruction encodings can alias its low registers.
+  uint8_t narrow_register_count;
+  // Prefer conditional memory updates when a loop can preserve a vector
+  // without a store, allowing implied guards to skip subsequent updates.
+  bool prefer_conditional_stores;
+  // Preferred power-of-two store span for distributed rows, or zero.
+  uint8_t row_store_bytes;
+  // Number of shared low address bits at which to stagger workgroup reads.
+  uint8_t row_stagger_bits;
+  // Optional per-invocation unit limit in this class at full residency.
+  uint32_t (*register_unit_limit)(const loom_target_facts_t* target_facts,
+                                  uint16_t register_class);
   // Costly result elements indexed by vector operation ordinal, or NULL.
   // These suppress optional splitting beyond the static component budget.
   const loom_scalar_type_set_t* costly_vector_elements;
@@ -315,6 +345,9 @@ typedef enum loom_target_contract_projection_flag_bits_e {
   // planning must project the producer closure with the selected operation so
   // every packet acquires a complete packet-local origin.
   LOOM_TARGET_CONTRACT_PROJECTION_FLAG_ROOT_PRODUCER_CLOSURE = 1u << 0,
+  // An operand or result is an indivisible target carrier. A rejected
+  // projection cannot fall back to the source operation's scalar lanes.
+  LOOM_TARGET_CONTRACT_PROJECTION_FLAG_WHOLE_VALUE = 1u << 1,
 } loom_target_contract_projection_flag_bits_t;
 typedef uint8_t loom_target_contract_projection_flags_t;
 
@@ -640,6 +673,8 @@ typedef struct loom_target_contract_query_environment_t {
   const loom_low_schedule_model_t* schedule_model;
   // Source value facts visible to the query.
   const loom_value_fact_table_t* fact_table;
+  // Subgroup participation at source operations, when supplied by the caller.
+  const struct loom_control_participation_t* subgroup_participation;
   // Shared reference/access scope valid for this immutable source snapshot.
   struct loom_storage_access_scope_t* storage_access;
   // Optional scoped vector lane projection used for candidate planning.

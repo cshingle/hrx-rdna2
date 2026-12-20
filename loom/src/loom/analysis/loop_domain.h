@@ -29,6 +29,57 @@ typedef struct loom_loop_domain_t {
   loom_value_id_t step;
 } loom_loop_domain_t;
 
+// Exact nonempty counted range. The final increment need not be representable.
+typedef struct loom_counted_range_t {
+  // Initial induction value, inclusive.
+  int64_t first;
+  // Positive difference between consecutive induction values.
+  int64_t step;
+  // Positive number of iterations.
+  int64_t trip_count;
+} loom_counted_range_t;
+
+// Projection of one executed induction onto a linear address. The
+// displacement of the lowest-addressed iteration is folded into the base.
+typedef struct loom_counted_axis_t {
+  // Nonnegative distance in address units between successive offsets.
+  int64_t stride;
+  // Number of offsets, including the first.
+  int64_t count;
+} loom_counted_axis_t;
+
+// Projects coefficient*i in either direction. A singleton contributes only
+// to |inout_base| and does not need a representable terminal increment.
+bool loom_counted_range_project(const loom_counted_range_t* range,
+                                int64_t coefficient, int64_t* inout_base,
+                                loom_counted_axis_t* out_axis);
+
+// Exact union of equal-width intervals, relative to the lowest address.
+typedef struct loom_counted_rows_t {
+  // Number of consecutive address units in each row.
+  int64_t width;
+  // Distance between row starts, or zero for a single dense interval.
+  int64_t stride;
+  // Start of the final row, inclusive. Zero for a single interval.
+  int64_t last_offset;
+} loom_counted_rows_t;
+
+// Projects |width| consecutive units over independent axes. Reorders the
+// caller's scratch by physical stride. Overlapping intervals can form a
+// dense row. Any gaps must repeat uniformly, without enumerating iterations.
+bool loom_counted_axes_project_rows(loom_counted_axis_t* axes,
+                                    iree_host_size_t axis_count, int64_t width,
+                                    loom_counted_rows_t* out_rows);
+
+// Maps each induction value i to |width| consecutive units beginning at
+// base + coefficient*i, where width is positive. Succeeds when they cover
+// one interval exactly once, in either direction. The result is its lowest
+// offset and length. The caller owns bounds relative to the underlying storage.
+bool loom_counted_range_dense_interval(const loom_counted_range_t* range,
+                                       int64_t base, int64_t coefficient,
+                                       int64_t width, int64_t* out_begin,
+                                       int64_t* out_length);
+
 // Returns true when every value admitted by the domain facts produces zero
 // iterations. The proof requires a positive integer step and lower_bound >=
 // upper_bound for the complete fact ranges.

@@ -8,6 +8,7 @@ from loom.target.arch.spirv.contracts.float_width import float_width_widen_rules
 from loom.target.arch.spirv.contracts.logical_core import (
     SPIRV_LOGICAL_CORE_CONTRACT_FRAGMENT,
 )
+from loom.target.arch.spirv.contracts.predicate import boolean_to_integer_rules
 from loom.target.arch.spirv.descriptors import SPIRV_LOGICAL_CORE_DESCRIPTOR_SET
 from loom.target.arch.spirv.features import feature_bits_value
 from loom.target.arch.spirv.ordinary_vector_conversion import (
@@ -98,8 +99,41 @@ def test_numeric_source_rules_cover_native_shapes_and_scalar_singletons() -> Non
         assert availability == expected_availability
 
 
+def test_scalar_predicate_widening_needs_only_the_result_integer_width() -> None:
+    expected = {
+        (op, f"i{width}") for op in ("extsi", "extui") for width in (8, 16, 32, 64)
+    }
+    for rule in boolean_to_integer_rules():
+        rule.validate(SPIRV_LOGICAL_CORE_DESCRIPTOR_SET)
+        patterns = {
+            guard.field: guard.type_pattern
+            for guard in rule.guards
+            if guard.kind is GuardKind.VALUE_TYPE
+        }
+        source, result = patterns["input"], patterns["result"]
+        dialect, op = rule.source_op.name.split(".")
+        assert source.element == "i1"
+        assert source.kind == result.kind == dialect == "scalar"
+        expected.remove((op, result.element))
+        literals = [value for step in rule.emit for value in step.immediates.values()]
+        assert literals == [-1 if op == "extsi" else 1, 0]
+        required = {
+            tuple(guard.descriptor.feature_mask_words)
+            for guard in rule.guards
+            if guard.kind is GuardKind.DESCRIPTOR_AVAILABLE
+        }
+        assert required == (
+            {(feature_bits_value((f"int{result.element[1:]}",)),)}
+            if result.element != "i32"
+            else set()
+        )
+    assert not expected
+
+
 def test_ieee_widening_covers_all_shapes_without_integer_width_features() -> None:
     rules = float_width_widen_rules()
+    float16 = feature_bits_value(("float16",))
+    features = feature_bits_value(("vulkan_shader", "float16", "float64"))
     actual = set()
     for rule in rules:
         rule.validate(SPIRV_LOGICAL_CORE_DESCRIPTOR_SET)
@@ -111,29 +145,32 @@ def test_ieee_widening_covers_all_shapes_without_integer_width_features() -> Non
         source, result = patterns["input"], patterns["result"]
         assert source.kind == result.kind
         assert source.lanes == result.lanes
-        actual.add((source.elements[0], result.elements[0], source.lanes))
-        features = feature_bits_value(("vulkan_shader", "float16", "float64"))
+        needs_half = any(
+            mask & float16
+            for guard in rule.guards
+            if guard.kind is GuardKind.DESCRIPTOR_AVAILABLE
+            for mask in guard.descriptor.feature_mask_words
+        )
+        actual.add((source.elements[0], result.elements[0], source.lanes, needs_half))
         for step in rule.emit:
             assert not any(
                 mask & ~features for mask in step.descriptor.feature_mask_words
             )
         assert rule.report_key.startswith("exact_binary")
         assert rule.emit[-1].results == {"dst": ValueRef.result("result")}
-        # Normalization remains a single native-vector conversion, not one
-        # floating conversion per lane or a call back into source legalization.
-        conversions = [
-            step for step in rule.emit if ".op_convert_s_to_f." in step.descriptor.key
-        ]
-        assert len(conversions) == 1
+        # Normalize all lanes together, including on storage-only profiles.
         prefix = "" if source.lanes in (None, 1) else f"v{source.lanes}"
-        assert (
-            conversions[0].descriptor.key
-            == f"spirv.op_convert_s_to_f.{prefix}i32.{prefix}f32"
-        )
+        assert [
+            step.descriptor.key
+            for step in rule.emit
+            if step.descriptor.key.startswith("spirv.op_convert_s_to_f.")
+        ] == [f"spirv.op_convert_s_to_f.{prefix}i32.{prefix}f32"]
+    assert len(rules) == len(actual)
     assert actual == {
-        (source, result, lanes)
+        (source, result, lanes, needs_half)
         for source, result in (("f16", "f32"), ("f16", "f64"), ("f32", "f64"))
         for lanes in (None, 1, 2, 3, 4)
+        for needs_half in ((True, False) if source == "f16" else (False,))
     }
 
 

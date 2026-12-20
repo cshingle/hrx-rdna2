@@ -47,10 +47,10 @@ void ExpectEncoding(iree_tokenizer_t* tokenizer, const std::string& input,
   EXPECT_EQ(actual, expected);
 }
 
-void ExpectStreamingEncoding(iree_tokenizer_t* tokenizer,
-                             const std::string& input,
-                             const std::vector<int32_t>& expected,
-                             size_t transform_size = 0) {
+void ExpectStreamingEncoding(
+    iree_tokenizer_t* tokenizer, const std::string& input,
+    const std::vector<int32_t>& expected, size_t transform_size = 0,
+    iree_allocator_t allocator = iree_allocator_system()) {
   iree_host_size_t state_size = 0;
   IREE_ASSERT_OK(
       iree_tokenizer_encode_state_calculate_size(tokenizer, &state_size));
@@ -67,7 +67,7 @@ void ExpectStreamingEncoding(iree_tokenizer_t* tokenizer,
         iree_make_byte_span(state_storage.data(), state_storage.size()),
         iree_make_byte_span(transform_storage.data(), transform_storage.size()),
         iree_tokenizer_offset_run_list_empty(), IREE_TOKENIZER_ENCODE_FLAG_NONE,
-        iree_allocator_system(), &state));
+        allocator, &state));
     std::vector<int32_t> actual;
     size_t position = 0;
     size_t capacity = 0;
@@ -115,9 +115,9 @@ TEST(TokenizerAddedTokensTest, RolesAndControlAreIndependentOfModelFallback) {
     "model":{"type":"BPE","byte_level":true,"unk_token":"?",
              "vocab":{"?":0,"a":1,"Ġ":2,"Ġa":3},"merges":[["Ġ","a"]]},
     "piece_normalizer":{"type":"PrefixSpace"},
-    "added_tokens":[{"id":4,"content":"<c>","special":false,"control":true,
+    "added_tokens":[{"id":4,"content":"<Ġ>","special":false,"control":true,
                      "single_word":false,"normalized":false,"lstrip":false,"rstrip":false}],
-    "role_to_token":{"unk_token":"<c>","eos_token":"\u003cc>","bos_token":"a"},
+    "role_to_token":{"unk_token":"<Ġ>","eos_token":"\u003cĠ>","bos_token":"a"},
     "decoder":{"type":"ByteLevel"},"version":"2.0"
   })";
   iree_tokenizer_t* tokenizer = nullptr;
@@ -133,7 +133,7 @@ TEST(TokenizerAddedTokensTest, RolesAndControlAreIndependentOfModelFallback) {
   EXPECT_TRUE(iree_any_bit_set(iree_tokenizer_vocab_token_attrs(vocab, 4),
                                IREE_TOKENIZER_TOKEN_ATTR_CONTROL));
   const std::vector<int32_t> expected{3, 4, 2, 0};
-  ExpectStreamingEncoding(tokenizer, "a<c>z", expected);
+  ExpectStreamingEncoding(tokenizer, "a<Ġ>z", expected);
   char output[8];
   iree_host_size_t length = 0;
   IREE_EXPECT_OK(iree_tokenizer_decode(
@@ -141,7 +141,8 @@ TEST(TokenizerAddedTokensTest, RolesAndControlAreIndependentOfModelFallback) {
       IREE_TOKENIZER_DECODE_FLAG_SKIP_SPECIAL_TOKENS,
       iree_make_mutable_string_view(output, sizeof(output)),
       iree_allocator_system(), &length));
-  EXPECT_EQ(std::string(output, length), " a<c> ?");
+  // Hugging Face applies the decoder even to added spellings.
+  EXPECT_EQ(std::string(output, length), " a< > ?");
   iree_tokenizer_free(tokenizer);
 }
 
@@ -153,14 +154,15 @@ TEST(TokenizerAddedTokensTest, FirstPieceAndUnicodeWhitespaceInSchema2) {
     "pre_tokenizer":{"type":"Split","pattern":{"String":"_"},
                      "behavior":"MergedWithNext"},
     "model":{"type":"WordLevel","unk_token":"?",
-             "vocab":{"?":0,"_a":1,"_b":2,"b":3}},
+             "vocab":{"?":0,"_parameter":1,"_b":2,"b":3}},
     "added_tokens":[{"id":4,"content":"#","special":true,"control":false,
                      "single_word":false,"normalized":false,"lstrip":false,"rstrip":false}]
   })");
   iree_tokenizer_t* tokenizer = nullptr;
   IREE_ASSERT_OK(iree_tokenizer_from_huggingface_json(
       json, iree_allocator_system(), &tokenizer));
-  ExpectStreamingEncoding(tokenizer, "a\u3000b#b", {1, 2, 4, 3});
+  ExpectStreamingEncoding(tokenizer, "parameter\u3000b#b", {1, 2, 4, 3});
+  ExpectStreamingEncoding(tokenizer, "parameter\t b#b", {1, 2, 4, 3}, 8);
   ExpectStreamingEncoding(tokenizer, "#b", {4, 3});
   iree_tokenizer_free(tokenizer);
 }
@@ -189,6 +191,20 @@ TEST(TokenizerAddedTokensTest, PiecePrefixesFollowBothMatchingPasses) {
                                                : std::vector<int32_t>{10, 1});
     iree_tokenizer_free(tokenizer);
   }
+}
+
+TEST(TokenizerAddedTokensTest, SpaceEndsAnIncompleteUtf8Sequence) {
+  std::string json =
+      TokenizerJson("null", "b b", R"({"type":"Metaspace","replacement":"_"})");
+  iree_tokenizer_t* tokenizer = nullptr;
+  IREE_ASSERT_OK(iree_tokenizer_from_huggingface_json(
+      iree_make_cstring_view(json.c_str()), iree_allocator_system(),
+      &tokenizer));
+  // The space cannot continue the lead byte. Emit its unknown ID and the
+  // next word without growing the caller's workspace.
+  ExpectStreamingEncoding(tokenizer, "\xDF a", {4, 0, 4, 1}, 32,
+                          iree_allocator_null());
+  iree_tokenizer_free(tokenizer);
 }
 
 TEST(TokenizerAddedTokensTest, UnicodeWordMarkersAcrossLongWhitespace) {
@@ -221,6 +237,24 @@ TEST(TokenizerAddedTokensTest, WhitespaceSplitRetainsUnmarkedWordBoundaries) {
       iree_make_cstring_view(kJson), iree_allocator_system(), &tokenizer));
   ExpectStreamingEncoding(tokenizer, "a\tb c", {0, 1, 2, 3});
   ExpectStreamingEncoding(tokenizer, "\u2003abc", {1, 4});
+  iree_tokenizer_free(tokenizer);
+}
+
+TEST(TokenizerAddedTokensTest, RingPressurePreservesMergesAndLeftStripping) {
+  constexpr char kJson[] = R"({
+    "normalizer":{"type":"Lowercase"},
+    "added_tokens":[{"id":4,"content":"<m>","normalized":true,"lstrip":true,
+                     "single_word":false,"rstrip":false,"special":true}],
+    "model":{"type":"BPE","vocab":{"a":0,"b":1,"ab":2," ":3},
+             "merges":[["a","b"]]}})";
+  iree_tokenizer_t* tokenizer = nullptr;
+  IREE_ASSERT_OK(iree_tokenizer_from_huggingface_json(
+      iree_make_cstring_view(kJson), iree_allocator_system(), &tokenizer));
+  // An eight-byte ring must make room. Omitting '?' exposes another merge.
+  ExpectStreamingEncoding(tokenizer, "bababa?babab", {1, 2, 2, 2, 2, 2}, 16,
+                          iree_allocator_null());
+  // Neither an open run of spaces nor a partial spelling commits the spaces.
+  ExpectStreamingEncoding(tokenizer, "ab       <M>ab", {2, 4, 2}, 16);
   iree_tokenizer_free(tokenizer);
 }
 
@@ -272,6 +306,33 @@ TEST(TokenizerAddedTokensTest, WordLevelLooksUpWholeBaseSpellings) {
   iree_tokenizer_free(tokenizer);
 }
 
+TEST(TokenizerAddedTokensTest, OnlyRawMatchesCanProduceRawOnlyIds) {
+  const std::string prefix = R"({"normalizer":{"type":"Lowercase"},
+    "pre_tokenizer":{"type":"WhitespaceSplit"},"added_tokens":[
+      {"id":1,"content":"a","special":true,"normalized":false,
+       "single_word":false,"lstrip":false,"rstrip":false},
+      {"id":2,"content":"<0x62>","special":true,"normalized":false,
+       "single_word":false,"lstrip":false,"rstrip":false}],"model":)";
+  for (
+      const char* model : {
+          R"({"type":"BPE","unk_token":"?","vocab":{"?":0},"merges":[],"byte_fallback":true})",
+          R"({"type":"Unigram","unk_id":0,"vocab":[["?",0]],"byte_fallback":true})",
+          R"({"type":"WordPiece","unk_token":"?","vocab":{"?":0}})",
+          R"({"type":"WordLevel","unk_token":"?","vocab":{"?":0}})",
+      }) {
+    SCOPED_TRACE(model);
+    const std::string json = prefix + model + "}";
+    iree_tokenizer_t* tokenizer = nullptr;
+    IREE_ASSERT_OK(iree_tokenizer_from_huggingface_json(
+        iree_make_cstring_view(json.c_str()), iree_allocator_system(),
+        &tokenizer));
+    // A normalized "A" and a byte fallback for "b" both miss the raw
+    // matcher. The two literal spellings still select their special IDs.
+    ExpectEncoding(tokenizer, "A a b <0x62>", {0, 1, 0, 2});
+    iree_tokenizer_free(tokenizer);
+  }
+}
+
 TEST(TokenizerAddedTokensTest, WordLevelBetweenRawAndNormalizedLiterals) {
   static constexpr char kModel[] = R"({
     "model":{"type":"WordLevel","vocab":{"?":0,"水":1,"x":2,"xx":3," ":4},
@@ -319,9 +380,8 @@ TEST(TokenizerAddedTokensTest, WordLevelUsesByteLevelSpellingsForLookup) {
 }
 
 TEST(TokenizerAddedTokensTest, DeclaredNormalizerProducesMatchingSpelling) {
-  // Independent tokenizers 0.23.3 oracle: the declared normalizer applies to
-  // normalized added-token patterns as well as unmatched input spans. The
-  // original vocabulary spelling and raw-token matching remain unchanged.
+  // The declared normalizer applies to normalized added-token patterns and
+  // unmatched input spans. Vocabulary spelling and raw matching are preserved.
   struct TestCase {
     // Declared normalizer JSON, excluding pre-tokenizer transformations.
     const char* normalizer;
@@ -337,6 +397,11 @@ TEST(TokenizerAddedTokensTest, DeclaredNormalizerProducesMatchingSpelling) {
       {R"({"type":"Strip","strip_left":true,"strip_right":true})", " ab ", "ab",
        " ab "},
       {R"({"type":"NFC"})", "e\\u0301", "é", "e\u0301"},
+      {R"({"type":"NFC"})", "Ḋ\\u0323", "Ḍ\u0307", "Ḋ\u0323"},
+      {R"({"type":"NFKC"})", "Ａ\\u030a", "Å", "Ａ\u030A"},
+      {R"({"type":"BertNormalizer","clean_text":true,"handle_chinese_chars":true,
+           "strip_accents":null,"lowercase":true})",
+       "a\\u1715\\u302Eb", "A\u302E\u200D\u1715B", "a\u1715\u302Eb"},
       {R"({"type":"Sequence","normalizers":[
              {"type":"NFD"},{"type":"StripAccents"},
              {"type":"Lowercase"}]})",

@@ -23,6 +23,8 @@ extern "C" {
 typedef struct iree_hal_amd_gpu_queue_lifecycle_t {
   // Closes acceptance while preserving accepted dependencies and work.
   void (*close)(iree_hal_queue_t* queue);
+  // Reads the concrete queue's admission bit even before release is handed off.
+  bool (*is_closed)(iree_hal_queue_t* queue);
   // Proves every accepted native/host owner has retired.
   bool (*is_idle)(iree_hal_queue_t* queue);
   // Joins CPU borrowers without certifying native capture retirement.
@@ -37,9 +39,11 @@ typedef struct iree_hal_amd_gpu_queue_lifecycle_t {
   void (*trim)(iree_hal_queue_t* queue);
   // Cold native scratch detachment, or NULL without firmware-managed scratch.
   amdf_status_t (*trim_scratch)(iree_hal_queue_t* queue);
-  // Configures optional capture after joining the queue's retirement tail.
-  iree_status_t (*set_profile)(iree_hal_queue_t* queue,
-                               iree_hal_amd_gpu_profile_t* profile);
+  // Configures capture after retirement. False leaves it unchanged while
+  // another publisher owns the queue. True supplies the configuration result.
+  bool (*try_set_profile)(iree_hal_queue_t* queue,
+                          iree_hal_amd_gpu_profile_t* profile,
+                          iree_status_t* out_status);
   // Wakes admission after the device latches a shader failure.
   void (*notify_failure)(iree_hal_queue_t* queue);
   // Borrows a device-registered axis until queue destruction.
@@ -49,11 +53,9 @@ typedef struct iree_hal_amd_gpu_queue_lifecycle_t {
   // Widens host dependency metadata under the exact publisher.
   iree_status_t (*reserve_frontiers)(iree_hal_queue_t* queue, uint32_t count,
                                      iree_notification_t* notification);
-  // Arms the bounded final-release handoff after source registration. The
-  // installed callback returns false to transfer the zero-reference queue to
-  // the lifecycle owner.
-  void (*set_release)(iree_hal_queue_t* queue,
-                      bool (*release)(void*, iree_hal_queue_t*),
+  // Final release closes the queue before calling the installed owner.
+  // Clearing the callback permits destruction after native teardown.
+  void (*set_release)(iree_hal_queue_t* queue, void (*release)(void*),
                       void* user_data);
   // Completed coordinate after the accepted-work join.
   uint64_t (*completed_epoch)(iree_hal_queue_t* queue);
@@ -165,10 +167,10 @@ typedef struct iree_hal_amd_gpu_queue_membership_t {
   iree_hal_amd_gpu_tsan_registry_t* tsan;
   // Allocation and mapping publishers following provisioned queue sources.
   iree_hal_amd_gpu_publication_source_t publication_tail[2];
-  // Number of non-compute completion callbacks following all queue callbacks.
-  uint32_t completion_tail_count;
-  // Immutable feedback/shutdown callbacks; waits are never borrowed.
-  iree_hal_amd_gpu_completion_source_t completion_tail[2];
+  // Optional diagnostic consumer, first in the terminal notification round.
+  iree_hal_amd_gpu_completion_source_t feedback_source;
+  // Final producer-idle check after queue retirement.
+  iree_hal_amd_gpu_completion_source_t shutdown_source;
   // Device-owned group namespace, retained once for all allocated coordinates.
   struct {
     // Retained tracker, or NULL outside a group.
@@ -189,6 +191,14 @@ typedef struct iree_hal_amd_gpu_queue_membership_t {
 
 void iree_hal_amd_gpu_queue_membership_initialize(
     iree_hal_amd_gpu_queue_membership_t* membership);
+
+// Fills the initial or replacement worker tables in device-lifecycle order.
+// Returns the populated completion count. The caller owns empty table storage
+// for every installed queue and device callback and excludes membership edits.
+uint32_t iree_hal_amd_gpu_queue_membership_write_sources(
+    iree_hal_amd_gpu_queue_membership_t* membership,
+    iree_hal_amd_gpu_publication_source_t* publication,
+    iree_hal_amd_gpu_completion_source_t* completion);
 
 // Releases vacant coordinate storage after both workers and every lifecycle
 // borrower have joined. Returns false if any acquired queue generation or
@@ -234,7 +244,8 @@ iree_status_t iree_hal_amd_gpu_queue_membership_assign_frontier(
     iree_hal_amd_gpu_queue_membership_t* membership,
     iree_async_frontier_tracker_t* tracker, iree_async_axis_t base_axis);
 
-// Cold failure fanout over acquired queues; provisioned queues are separate.
+// Wakes acquired queues that can still own accepted work, including after
+// final public release. The device notifies provisioned queues separately.
 void iree_hal_amd_gpu_queue_membership_notify_failure(
     iree_hal_amd_gpu_queue_membership_t* membership);
 
@@ -259,10 +270,10 @@ void iree_hal_amd_gpu_queue_membership_finish_failure(
 amdf_status_t iree_hal_amd_gpu_queue_membership_trim(
     iree_hal_amd_gpu_queue_membership_t* membership);
 
-// Begins/ends capture across provisioned and acquired queues. A published
-// policy covers concurrent construction; stable lifecycle borrows protect
-// released generations without blocking completion-owned retirement. Failure
-// clears every session borrow before returning.
+// Begins/ends capture across open queues. The public caller serializes
+// acquisition, release, and submission with these transitions. Queues
+// acquired during a session inherit it. End and failed begin also join the
+// last producer on a released queue without reconfiguring it.
 iree_status_t iree_hal_amd_gpu_queue_membership_set_profile(
     iree_hal_amd_gpu_queue_membership_t* membership,
     iree_hal_amd_gpu_profile_t* profile);

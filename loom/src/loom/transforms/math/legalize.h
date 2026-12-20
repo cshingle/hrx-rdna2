@@ -9,6 +9,7 @@
 #ifndef LOOM_TRANSFORMS_MATH_LEGALIZE_H_
 #define LOOM_TRANSFORMS_MATH_LEGALIZE_H_
 
+#include "loom/ops/combining.h"
 #include "loom/pass/types.h"
 #include "loom/target/legalization.h"
 #include "loom/target/math_policy.h"
@@ -24,9 +25,17 @@ extern "C" {
 const loom_target_legalizer_provider_t* loom_math_target_legalizer_provider(
     void);
 
-// Realizes exact numeric ordering with same-width integer lanes. Targets opt
-// in for element types that lack an efficient floating comparison. A legal
-// native extremum takes precedence over this composition.
+// Returns the integer extremum that orders raw sign-magnitude lanes for a
+// binary floating extremum, or LOOM_OP_KIND_UNKNOWN when neither operand
+// fixes the ordering. The caller still handles any NaNs permitted by |op|.
+loom_op_kind_t loom_math_extremum_bound_op(const loom_rewriter_t* rewriter,
+                                           const loom_op_t* op,
+                                           loom_type_t type,
+                                           loom_combining_kind_t kind);
+
+// Realizes exact numeric ordering with integer lanes. Targets opt in for
+// element types that lack an efficient floating comparison. A legal native
+// extremum takes precedence over this composition.
 iree_status_t loom_math_legalize_encoded_extremum(
     const loom_target_legalizer_entry_t* entry,
     loom_target_legalization_context_t* context, loom_op_t* op,

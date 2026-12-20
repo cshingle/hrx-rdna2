@@ -97,44 +97,6 @@ loom_runtime_pool_t* FixedWeightPool() {
   return weight_device_environment->fixed_pool();
 }
 
-iree_status_t AllocateElasticWeightPool(loom_runtime_device_t* device,
-                                        uint64_t slab_size,
-                                        uint64_t memory_limit,
-                                        loom_runtime_pool_t** out_pool) {
-  const auto* dispatch =
-      iree_hal_queue_family(loom_runtime_device_dispatch_queue(device));
-  auto* transfer_queue = loom_runtime_device_transfer_queue(device);
-  const auto* transfer = iree_hal_queue_family(transfer_queue);
-  const iree_hal_pool_family_access_t families[] = {
-      {
-          .family = dispatch,
-          .usage = IREE_HAL_BUFFER_USAGE_STORAGE |
-                   IREE_HAL_BUFFER_USAGE_TRANSFER |
-                   IREE_HAL_BUFFER_USAGE_DISPATCH_INDIRECT_PARAMETERS,
-      },
-      {.family = transfer, .usage = IREE_HAL_BUFFER_USAGE_TRANSFER},
-  };
-  const iree_hal_pool_scope_t scope = {
-      .family_count = dispatch == transfer ? 1u : 2u,
-      .families = families,
-  };
-  const auto* sanitizer = iree_hal_device_spec_sanitizer(
-      iree_hal_device_spec(loom_runtime_device_handle(device)));
-  const loom_runtime_pool_options_t options = {
-      .elastic = true,
-      .weight_slab_size = slab_size,
-      .state_slab_size = slab_size,
-      .memory_limit = memory_limit,
-      .asan = iree_any_bit_set(sanitizer->flags,
-                               IREE_HAL_DEVICE_SANITIZER_FLAG_ASAN)
-                  ? sanitizer->asan.pool_options
-                  : iree_hal_asan_pool_options_t{},
-  };
-  return loom_runtime_pool_allocate(
-      loom_runtime_device_group(device), scope, transfer_queue, &options,
-      NativeAllocator::ForDevice(device).allocator(), out_pool);
-}
-
 TEST_P(WeightsTest, ConfiguredPreparersAndSharedRootsPrepareEachTensorOnce) {
   IREE_ASSERT_OK(Compile(0, "target"));
   IREE_ASSERT_OK(Compile(1, "target"));
@@ -1930,10 +1892,9 @@ TEST_P(RejectedPreparationWeightsTest,
   IREE_ASSERT_OK(Compile(0, "target"));
   const auto root = Root(0, 0, 0);
   IREE_ASSERT_OK(loom_runtime_weights_allocate(
-      device_, transfer_, &rejected_dispatch_,
-      loom_runtime_pool_fixed_source(storage_owner_), nullptr, pool_, geometry,
-      arena_, loom_runtime_pool_workspace(storage_owner_), 0, 1, &root,
-      host_allocator_, &plans_[0]));
+      device_, transfer_, &rejected_dispatch_, DevicePlacement(), nullptr,
+      loom_runtime_pool_workspace(storage_owner_), 0, 1, &root, host_allocator_,
+      &plans_[0]));
   IREE_ASSERT_OK(Prepare(plans_[0], {path_.path()}));
   const auto original = iree_hal_buffer_virtual_view(buffers_[0][0]);
   IREE_ASSERT_OK(loom_runtime_weights_activate(plans_[0]));

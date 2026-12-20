@@ -8,6 +8,7 @@
 #define LOOM_TRANSFORMS_VECTOR_PACKET_PLAN_H_
 
 #include "iree/base/api.h"
+#include "iree/base/internal/math.h"
 #include "loom/ir/scalar_type.h"
 #include "loom/ops/vector/memory.h"
 #include "loom/target/legalization.h"
@@ -17,10 +18,9 @@
 extern "C" {
 #endif
 
-// Maximum source packet operations cloned by the alias-preserving static
-// fallback. Larger producer graphs stage through one private vector so compile
-// time and emitted code remain proportional to the graph instead of the
-// product of graph size and packet count.
+// Maximum packet operations in a single static capture. Larger graphs use
+// a loop when possible. Targets without private staging can keep the required
+// output snapshot in SSA and retire one bounded group of inputs at a time.
 #define LOOM_VECTOR_PACKET_STATIC_OP_LIMIT 64u
 
 // Keep short runs of independent native transfers in one scheduling region.
@@ -32,10 +32,43 @@ extern "C" {
 // aggregate types from expanding without limit.
 #define LOOM_VECTOR_PACKET_DYNAMIC_WINDOW_OP_LIMIT 384u
 
+// Bounds static expansion of a component, including additional packet origins.
+static inline uint32_t loom_vector_component_expansion_op_limit(
+    const loom_target_vector_packet_policy_t* policy) {
+  return policy->maximum_component_expansion_op_count
+             ? policy->maximum_component_expansion_op_count
+             : LOOM_VECTOR_PACKET_STATIC_OP_LIMIT;
+}
+
+static inline bool loom_vector_packet_retains_compute_width(
+    const loom_target_vector_packet_policy_t* policy) {
+  return iree_any_bit_set(
+      policy->flags,
+      LOOM_TARGET_VECTOR_PACKET_POLICY_FLAG_RETAIN_COMPUTE_WIDTH);
+}
+
 static inline bool loom_vector_packet_private_staging_allowed(
     const loom_target_vector_packet_policy_t* policy) {
   return !iree_any_bit_set(
       policy->flags, LOOM_TARGET_VECTOR_PACKET_POLICY_FLAG_NO_PRIVATE_STAGING);
+}
+
+// Without indexed carriers or private storage, a full snapshot must stay
+// in SSA as individual register packets.
+static inline bool loom_vector_packet_requires_register_snapshot(
+    const loom_target_vector_packet_policy_t* policy) {
+  return !policy->maximum_indexed_bit_count &&
+         !loom_vector_packet_private_staging_allowed(policy);
+}
+
+// A single snapshot can feed every occurrence of a repeated operand.
+// Multiple snapshots that already fill the bank leave no scratch registers
+// for the computation. Prefer capturing the output of each packet instead.
+static inline bool loom_vector_packet_inputs_fill_registers(
+    const loom_target_vector_packet_policy_t* policy, uint32_t packet_count,
+    uint32_t load_count) {
+  return policy->packet_register_count && load_count > 1u &&
+         (uint64_t)packet_count * load_count >= policy->packet_register_count;
 }
 
 typedef struct loom_vector_packet_shape_t {
@@ -116,8 +149,8 @@ typedef enum loom_vector_packet_selection_flag_bits_e {
   // remain whole while narrower packets consume its result. Subset windows
   // omit this flag so their producer graph can compute only observed lanes.
   LOOM_VECTOR_PACKET_SELECTION_FLAG_CONSUME_ALL_LANES = 1u << 2,
-  // The store can consume a reinterpreted register tuple as independent
-  // transfers. Keep that tuple intact through producer selection.
+  // Keep element-changing bitcasts for stores that can transfer reinterpreted
+  // registers directly. Shape-only aliases still forward the producer.
   LOOM_VECTOR_PACKET_SELECTION_FLAG_CAPTURE_BITCASTS = 1u << 3,
   // The whole expression exceeds the indexed register width. Projected
   // operations can use bounded lane loops when they have no native contract.
@@ -125,6 +158,10 @@ typedef enum loom_vector_packet_selection_flag_bits_e {
   // Keep a short native prefix together. Clear this when a full packet
   // needs further arithmetic legalization.
   LOOM_VECTOR_PACKET_SELECTION_FLAG_STATIC_PREFIX = 1u << 5,
+  // The target groups independent reads and full packets compute natively.
+  LOOM_VECTOR_PACKET_SELECTION_FLAG_GROUP_READS = 1u << 6,
+  // All full-width loads and stores in the group are native transfers.
+  LOOM_VECTOR_PACKET_SELECTION_FLAG_NATIVE_TRANSFERS = 1u << 7,
 } loom_vector_packet_selection_flag_bits_t;
 typedef uint8_t loom_vector_packet_selection_flags_t;
 
@@ -134,6 +171,29 @@ typedef struct loom_vector_packet_value_t {
   // Direct scalar value for a one-lane packet, or invalid when unavailable.
   loom_value_id_t scalar;
 } loom_vector_packet_value_t;
+
+// Borrowed coordinates of a dense transfer. After selection no layout
+// facts or footprint analysis are needed to advance along the final axis.
+typedef struct loom_vector_packet_address_t {
+  // Full-rank coordinates with INT64_MIN for each dynamic axis.
+  const int64_t* static_indices;
+  // SSA indices of the dynamic axes, in axis order.
+  const loom_value_id_t* dynamic_indices;
+  // Typed view being accessed.
+  loom_value_id_t view;
+  // Number of axes in the view.
+  uint16_t rank;
+  // Number of dynamic SSA indices.
+  uint16_t dynamic_count;
+} loom_vector_packet_address_t;
+
+// Information shared by a streamed transfer and an immutable load plan.
+typedef struct loom_vector_packet_memory_t {
+  // View coordinates at the authored transfer.
+  loom_vector_packet_address_t address;
+  // Cache hints forwarded to every generated access.
+  loom_vector_memory_cache_policy_t cache_policy;
+} loom_vector_packet_memory_t;
 
 typedef struct loom_vector_packetized_value_t {
   // Original oversized source value represented by a native packet.
@@ -149,8 +209,13 @@ typedef struct loom_vector_packetized_value_t {
   loom_vector_packet_source_mode_t source_mode;
   // Immutable private view owned by this plan when source_mode is STAGED.
   loom_value_id_t staging_view;
-  // Authored packet tuple retained for snapshot materialization.
-  loom_value_fact_vector_partition_t source_partition;
+  // A load either streams from its authored address or consumes a snapshot.
+  union {
+    // Borrowed transfer for a MEMORY_LOAD source.
+    loom_vector_packet_memory_t memory;
+    // Immutable partition for SNAPSHOT and STAGED sources.
+    loom_value_fact_vector_partition_t source_partition;
+  };
   // Native packet materialized for the current physical loop iteration.
   loom_vector_packet_value_t packet;
 } loom_vector_packetized_value_t;
@@ -167,6 +232,8 @@ typedef struct loom_vector_packetization_t {
   const loom_target_vector_packet_policy_t* policy;
   // Captured-value boundaries accepted while selecting the producer graph.
   loom_vector_packet_selection_flags_t selection_flags;
+  // Widest memory input lane in the graph, bounding the cost of read-ahead.
+  uint16_t maximum_load_element_bit_count;
   // Source location assigned to slices of captured graph leaves.
   loom_location_id_t captured_value_location;
   // One-based roots selected by the low source-ID bits; zero is an empty root.
@@ -177,6 +244,8 @@ typedef struct loom_vector_packetization_t {
   uint32_t value_count;
   // Number of allocated value entries.
   uint32_t value_capacity;
+  // Distinct ordinary loads that can move to the consumer.
+  uint32_t streamed_load_count;
   // Zero for transfers alone, one for independent computations, and the
   // largest number of jointly produced results for a streamed tuple.
   uint16_t maximum_result_count;
@@ -211,6 +280,42 @@ bool loom_vector_packet_shape_from_type(
 bool loom_vector_packet_shape_has_source_carriers(
     const loom_target_legalization_context_t* context, loom_type_t vector_type,
     const loom_vector_packet_shape_t* shape);
+
+// A static component has full packets followed by one exact suffix or one
+// smaller packet for each set bit in that suffix.
+static inline bool loom_vector_component_splits_tail(
+    const loom_target_vector_packet_policy_t* policy) {
+  return iree_any_bit_set(
+      policy->flags,
+      LOOM_TARGET_VECTOR_PACKET_POLICY_FLAG_POWER_OF_TWO_COMPONENTS);
+}
+
+// Charges every piece of the suffix against the static expansion budget.
+static inline uint32_t loom_vector_component_packet_count(
+    const loom_target_vector_packet_policy_t* policy, uint32_t lane_count,
+    uint32_t width) {
+  const uint32_t tail = lane_count % width;
+  return lane_count / width + (loom_vector_component_splits_tail(policy)
+                                   ? (uint32_t)iree_math_count_ones_u32(tail)
+                                   : (uint32_t)(tail != 0));
+}
+
+// Selects the next packet from a nonempty component or load snapshot.
+static inline uint32_t loom_vector_component_packet_width(
+    const loom_target_vector_packet_policy_t* policy, uint32_t remaining,
+    uint32_t width) {
+  if (remaining >= width) {
+    return width;
+  }
+  return loom_vector_component_splits_tail(policy)
+             ? UINT32_C(1) << iree_math_floor_log2_u64(remaining)
+             : remaining;
+}
+
+// Returns whether the exact pieces of a component suffix all have carriers.
+bool loom_vector_component_tail_has_carriers(
+    const loom_target_legalization_context_t* context, loom_type_t type,
+    uint32_t lane_count, uint32_t width);
 
 // Returns target-native lane candidates for an operation whose vector operands
 // and results share a logical lane count. Scalar operands remain unchanged.
@@ -303,28 +408,50 @@ bool loom_vector_packet_table_lookup_shape(
 loom_type_t loom_vector_packet_type(loom_type_t vector_type,
                                     uint32_t lane_count);
 
-bool loom_vector_packet_memory_can_build_chunk_origins(
-    const loom_target_legalization_context_t* context,
-    const loom_vector_memory_footprint_t* footprint,
-    const loom_vector_packet_shape_t* shape);
+// Dense transfers have one origin per view axis. INT64_MIN marks an
+// index-typed dynamic operand, already ordered by axis in verified IR.
+// Every partition starts at a subset of these scalar lane origins.
+static inline bool loom_vector_packet_memory_can_build_chunk_origins(
+    const loom_vector_memory_footprint_t* footprint, uint32_t lane_count) {
+  const loom_attribute_t indices = footprint->static_indices;
+  return indices.i64_array[indices.count - 1u] <=
+         INT64_MAX - (int64_t)(lane_count - 1u);
+}
 
-iree_status_t loom_vector_packet_memory_build_chunk_origin(
-    loom_target_legalization_context_t* context,
-    loom_value_slice_t source_dynamic_indices,
-    loom_attribute_t source_static_indices, const loom_op_t* memory_op,
-    uint32_t lane_offset, const loom_value_id_t** out_dynamic_indices,
-    iree_host_size_t* out_dynamic_index_count,
-    const int64_t** out_static_indices,
-    iree_host_size_t* out_static_index_count, bool* out_built);
+static inline loom_vector_packet_address_t loom_vector_packet_address(
+    const loom_vector_memory_footprint_t* footprint) {
+  const loom_vector_packet_address_t address = {
+      .static_indices = footprint->static_indices.i64_array,
+      .dynamic_indices = footprint->dynamic_indices.values,
+      .view = footprint->view,
+      .rank = footprint->static_indices.count,
+      .dynamic_count = footprint->dynamic_indices.count,
+  };
+  return address;
+}
 
-iree_status_t loom_vector_packet_memory_build_dynamic_chunk_origin(
-    loom_target_legalization_context_t* context,
-    const loom_vector_memory_footprint_t* footprint, const loom_op_t* memory_op,
-    loom_value_id_t dynamic_lane_offset,
-    const loom_value_id_t** out_dynamic_indices,
-    iree_host_size_t* out_dynamic_index_count,
-    const int64_t** out_static_indices,
-    iree_host_size_t* out_static_index_count);
+// Retains the part of an admitted dense transfer needed for every packet.
+static inline bool loom_vector_packet_memory_select(
+    const loom_module_t* module, const loom_op_t* op,
+    const loom_vector_memory_footprint_t* footprint, uint32_t lane_count,
+    loom_vector_packet_memory_t* out_memory) {
+  if (!loom_vector_packet_memory_can_build_chunk_origins(footprint,
+                                                         lane_count) ||
+      !loom_vector_memory_cache_policy_from_op(module, op,
+                                               &out_memory->cache_policy)) {
+    return false;
+  }
+  out_memory->address = loom_vector_packet_address(footprint);
+  return true;
+}
+
+// Advances a copy of the selected address by |dynamic_offset|, or by
+// |static_offset| when the dynamic value is absent. Changed arrays belong to
+// the builder arena. Unchanged arrays still borrow their original storage.
+iree_status_t loom_vector_packet_advance_address(
+    loom_builder_t* builder, loom_location_id_t location,
+    uint32_t static_offset, loom_value_id_t dynamic_offset,
+    loom_vector_packet_address_t* address);
 
 const loom_fact_context_t* loom_vector_packet_fact_context(
     const loom_target_legalization_context_t* context);
@@ -345,6 +472,19 @@ bool loom_vector_packet_shared_snapshot_requires_staging(
     loom_vector_packetization_t* packetization,
     const loom_vector_packet_shape_t* shape, const loom_op_t* root_op);
 
+// Proves independence of entire views from their indexed byte intervals,
+// storage roots, and restrict associations. Individual transfer coordinates
+// cannot justify moving a read across earlier writes to the same destination.
+bool loom_vector_packet_views_are_nonconflicting(
+    const loom_target_legalization_context_t* context, loom_value_id_t left,
+    loom_value_id_t right);
+
+// Tests whether an ordinary vector.load can reach the consumer through the
+// indexed barriers, including independent writes to a vector.store's view.
+iree_status_t loom_vector_packet_read_can_cross(
+    loom_target_legalization_context_t* context, const loom_op_t* read,
+    const loom_op_t* consumer, bool* out_can_cross);
+
 // Classifies which exclusive ordinary loads can move from their authored
 // observation point to the root using indexed motion analysis.
 iree_status_t loom_vector_packet_classify_memory_loads(
@@ -356,6 +496,14 @@ bool loom_vector_packet_tuple_is_exclusive(
     loom_vector_packetization_t* packetization, const loom_op_t* store,
     const loom_op_t* sibling_store);
 
+// Maximum number of consecutive results to capture at once. A group of
+// more than one fits all its input packets in the static capture budget.
+uint32_t loom_vector_packet_capture_group_capacity(
+    const loom_vector_packetization_t* packetization,
+    const loom_vector_packet_shape_t* shape);
+
+// Later operands may have narrowed the selected width. Each retained
+// snapshot must still supply a whole number of packets at the final width.
 bool loom_vector_packet_can_materialize(
     const loom_vector_packetization_t* packetization,
     const loom_vector_packet_shape_t* shape);

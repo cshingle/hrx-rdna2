@@ -10,6 +10,62 @@
 #include "loom/ops/vector/ops.h"
 #include "loom/transforms/vector/packet_plan.h"
 
+loom_vector_packet_window_demand_t loom_vector_packet_shared_window_demand(
+    const loom_module_t* module, loom_value_id_t source,
+    const loom_block_t* consumer_block) {
+  const loom_value_t* value = loom_module_value(module, source);
+  if (value->use_count < 2 || loom_value_has_attribute_uses(value) ||
+      loom_module_value_has_type_uses(module, source)) {
+    return (loom_vector_packet_window_demand_t){0};
+  }
+  // Charge overlap each time. A collection of disjoint or overlapping
+  // windows must read and compute at most the original number of lanes.
+  const uint32_t lane_count = loom_type_dim_static_size_at(value->type, 0);
+  uint32_t remaining = lane_count;
+  uint32_t widest = 0;
+  const loom_use_t* use = NULL;
+  loom_value_for_each_use(value, use) {
+    const loom_op_t* slice = loom_use_user_op(*use);
+    if (!loom_vector_slice_isa(slice) ||
+        loom_vector_slice_offsets(slice).count != 0 ||
+        (consumer_block && slice->parent_block != consumer_block)) {
+      return (loom_vector_packet_window_demand_t){0};
+    }
+    const loom_type_t type =
+        loom_module_value_type(module, loom_vector_slice_result(slice));
+    if (loom_type_dim_is_dynamic_at(type, 0)) {
+      return (loom_vector_packet_window_demand_t){0};
+    }
+    const uint32_t width = loom_type_dim_static_size_at(type, 0);
+    if (!width || width > remaining) {
+      return (loom_vector_packet_window_demand_t){0};
+    }
+    remaining -= width;
+    widest = iree_max(widest, width);
+  }
+  // Joining the complete snapshot costs one operation. Rebuilding a window
+  // needs both a transfer and a selection for each packet before the join.
+  const uint32_t packets = LOOM_VECTOR_PACKET_STATIC_OP_LIMIT - 1u;
+  uint32_t minimum_width =
+      iree_max((lane_count - 1u) / packets, (widest - 1u) / (packets / 2u)) +
+      1u;
+  // A balanced tuple already forms pairs of neighboring packets. Allow a
+  // window to reuse a pair. Regrouping more packets across the entire
+  // tuple can cost another join at each use.
+  const uint32_t pair_width = (widest - 1u) / 2u + 1u;
+  if (!remaining && minimum_width < pair_width) {
+    const uint32_t transfers =
+        packets - iree_min(packets - 1u, value->use_count);
+    const uint32_t grouped_width = (lane_count - 1u) / transfers + 1u;
+    minimum_width =
+        iree_max(minimum_width, iree_min(pair_width, grouped_width));
+  }
+  return (loom_vector_packet_window_demand_t){
+      .minimum_width = minimum_width,
+      .full_window_width = remaining ? 0 : widest,
+  };
+}
+
 // Advances through the retained tuple in lane order. For a multi-level
 // concat tree each piece must occupy an aligned subtree. For example,
 // a four-lane window over 1 + 2 + 1 lanes needs two pairs, never a triple.
@@ -20,8 +76,8 @@ typedef struct loom_vector_packet_window_t {
   uint32_t offset;
   // Number of lanes already contributed to the output.
   uint32_t position;
-  // A single join can use two native fragments even with unequal widths.
-  bool native_pair;
+  // Take whole fragments when one window or an unequal pair is native.
+  bool native_widths;
 } loom_vector_packet_window_t;
 
 static uint32_t loom_vector_packet_window_take(
@@ -30,7 +86,7 @@ static uint32_t loom_vector_packet_window_take(
       iree_min(window->component->lane_count - window->offset,
                lane_count - window->position);
   uint32_t width = available;
-  if (available != lane_count && !window->native_pair) {
+  if (!window->native_widths) {
     int exponent = iree_math_floor_log2_u64(available);
     if (window->position != 0) {
       exponent = iree_min(exponent,
@@ -101,6 +157,8 @@ iree_status_t loom_vector_packet_materialize_partition_slice(
     loom_type_t result_type, uint32_t piece_limit, loom_location_id_t location,
     loom_value_id_t* out_result) {
   const uint32_t lane_count = loom_type_dim_static_size_at(result_type, 0);
+  partition = loom_value_fact_vector_partition_for_slice(partition, lane_offset,
+                                                         lane_count);
   loom_vector_packet_window_t window = {0};
   if (partition.snapshot_lane_count) {
     window.component = partition.snapshot_components +
@@ -119,10 +177,15 @@ iree_status_t loom_vector_packet_materialize_partition_slice(
   // A suffix and prefix need no intermediate carrier. For example, a
   // target with native triples can slice four lanes as 3 + 1 directly.
   const uint32_t first = window.component->lane_count - window.offset;
-  if (first < lane_count &&
-      lane_count - first <= window.component[1].lane_count &&
-      first != lane_count - first) {
-    window.native_pair =
+  if (first >= lane_count) {
+    // A slice inside a native register can still have a non-native width.
+    window.native_widths =
+        (window.offset == 0 && first == lane_count) ||
+        !context->vector_packet_policy ||
+        !loom_vector_component_splits_tail(context->vector_packet_policy);
+  } else if (lane_count - first <= window.component[1].lane_count &&
+             first != lane_count - first) {
+    window.native_widths =
         loom_target_legalization_has_source_vector_carrier(
             context, loom_vector_packet_type(result_type, first),
             LOOM_VALUE_ID_INVALID) &&
@@ -232,7 +295,7 @@ iree_status_t loom_vector_legalize_indexed_slice(
     const loom_vector_packet_window_t window = {
         .component = components + start / input_width,
         .offset = lane - shift,
-        .native_pair = true,
+        .native_widths = true,
     };
     const uint32_t extent =
         shift ? width + iree_min(width, window.component[1].lane_count) : lanes;

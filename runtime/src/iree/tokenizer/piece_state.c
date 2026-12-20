@@ -35,7 +35,7 @@ iree_mutable_string_view_t iree_tokenizer_piece_state_output(
 iree_host_size_t iree_tokenizer_piece_state_process(
     const iree_tokenizer_piece_normalizer_t* normalizer,
     iree_tokenizer_piece_state_t* state, iree_string_view_t input,
-    iree_mutable_string_view_t output, bool has_pending_text,
+    iree_mutable_string_view_t output, bool span_open,
     iree_host_size_t* out_written, bool* out_split) {
   *out_split = false;
   const bool unicode =
@@ -49,7 +49,7 @@ iree_host_size_t iree_tokenizer_piece_state_process(
       // Defer the separator until the next word. Leading and trailing runs
       // can be arbitrarily long without retaining any whitespace.
       if (normalizer->whitespace == IREE_TOKENIZER_WHITESPACE_SPLIT) {
-        if (written || has_pending_text) {
+        if (written || span_open) {
           *out_split = true;
           break;
         }
@@ -76,16 +76,26 @@ iree_host_size_t iree_tokenizer_piece_state_process(
       }
     }
 
-    // Copy an ordinary run at once for the ASCII space policy. No character
-    // beyond the first can affect the prefix decision.
+    // Only the first scalar can trigger a prefix. Extend the copy up to
+    // the next possible separator without crossing the output limit.
     if (!unicode) {
       iree_host_size_t count =
           iree_min(input.size - read, output.size - written);
       const char* space = memchr(input.data + read, ' ', count);
       next = space ? (iree_host_size_t)(space - input.data) : read + count;
-      if (next < input.size) {
+      // Only an output cut before a continuation byte can split a scalar.
+      // A space ends the run even if the preceding bytes are malformed.
+      if (next < input.size && ((uint8_t)input.data[next] & 0xC0) == 0x80) {
         next -= iree_unicode_utf8_incomplete_tail_length(input.data + read,
                                                          next - read);
+      }
+    } else if (scalar < 0x80) {
+      // ASCII above space contains no Unicode whitespace.
+      iree_host_size_t limit =
+          read + iree_min(input.size - read, output.size - written);
+      if (next < limit) {
+        next += iree_unicode_ascii_range_prefix_length(
+            input.data + next, limit - next, 0x21, 0x7F);
       }
     }
     if (next == read || next - read > output.size - written) {

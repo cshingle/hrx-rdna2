@@ -25,22 +25,18 @@ typedef struct loom_vector_packet_load_plan_t {
   loom_op_t* source_op;
   // Optional authored contract result retained by a reporting caller.
   const loom_target_contract_query_result_t* authored_query_result;
-  // View read by the source load.
-  loom_value_id_t view;
-  // First transfer in a split terminal packet, or zero for a flat partition.
-  uint32_t split_tail_start;
   // Original vector type reconstructed from the selected packets.
   loom_type_t vector_type;
-  // Borrowed scalar SSA address operands, unchanged through emission.
-  loom_value_slice_t dynamic_indices;
-  // Borrowed immutable logical origin indices.
-  loom_attribute_t static_indices;
-  // Authored cache policy forwarded to the generated reads.
-  loom_vector_memory_cache_policy_t cache_policy;
+  // Borrowed view coordinates and cache hints for all packet reads.
+  loom_vector_packet_memory_t memory;
+  // First transfer in a split terminal packet, or zero for a flat partition.
+  uint32_t split_tail_start;
   // Number of vector packets, including a possible scalar-built suffix.
   uint32_t component_count;
   // Number of scalar loads in the terminal suffix, or zero.
   uint32_t scalar_lane_count;
+  // Prefix of regular snapshot packets issued in independent read groups.
+  uint32_t grouped_component_count;
   // Selected widths; a zero last entry denotes the scalar-built suffix.
   const uint32_t* lane_counts;
   // Placed scratch for emitted packet values, filled only during emission.
@@ -49,26 +45,45 @@ typedef struct loom_vector_packet_load_plan_t {
   loom_value_id_t* scalar_values;
 } loom_vector_packet_load_plan_t;
 
-// Selects a load expansion no wider than |maximum_lane_count|; zero retains the
-// ordinary target-selected width. With |require_native_memory|, the load
-// must have a target transfer for its full packets. A NULL plan keeps the
-// original load with the caller.
+typedef struct loom_vector_packet_load_selection_t {
+  // Source reserved for fixed windows when there is no whole-load plan.
+  // An invalid address view then means neither expansion was selected.
+  loom_vector_packet_memory_t memory;
+  // Complete expansion, or NULL if it was not selected.
+  loom_vector_packet_load_plan_t* plan;
+} loom_vector_packet_load_selection_t;
+
+typedef enum loom_vector_packet_load_partition_e {
+  // Keep the regular widths in the supplied shape.
+  LOOM_VECTOR_PACKET_LOAD_REGULAR,
+  // A regular snapshot feeding both packed and individually split transfers.
+  LOOM_VECTOR_PACKET_LOAD_GROUPED,
+  // Split the shape into preferred memory transfers and residual scalar reads.
+  LOOM_VECTOR_PACKET_LOAD_MEMORY,
+  // Require a target transfer for each full packet of the memory partition.
+  LOOM_VECTOR_PACKET_LOAD_NATIVE,
+  // Select transfers within each admitted arithmetic packet, including tails.
+  LOOM_VECTOR_PACKET_LOAD_COMPONENT,
+} loom_vector_packet_load_partition_t;
+
+// Selects a load expansion no wider than |maximum_lane_count|. Zero retains
+// the ordinary target-selected width. An ordinary memory partition can also
+// reserve the address for fixed windows observed at the original read.
 // All target and fact queries finish before this returns. No IR is changed.
 iree_status_t loom_vector_packet_load_plan_select(
     loom_target_legalization_context_t* context, loom_op_t* source_op,
     const loom_target_vector_packet_policy_t* policy,
-    uint32_t maximum_lane_count, bool require_native_memory,
-    loom_vector_packet_load_plan_t** out_plan);
+    uint32_t maximum_lane_count, loom_vector_packet_load_partition_t partition,
+    loom_vector_packet_load_selection_t* out_selection);
 
-// Retains regular geometric widths or selects exact memory widths within
-// |shape|. Both forms use the target's representation for single lanes.
+// Plans transfers within |shape| using the target's singleton representation.
 // Exact expansions beyond the static packet bound return a NULL plan.
 iree_status_t loom_vector_packet_load_plan_allocate(
     loom_target_legalization_context_t* context, loom_op_t* source_op,
-    const loom_target_vector_packet_policy_t* policy,
-    const loom_vector_memory_footprint_t* footprint,
-    const loom_vector_packet_shape_t* shape, bool exact_components,
-    loom_vector_memory_cache_policy_t cache_policy,
+    const loom_target_vector_packet_policy_t* policy, loom_type_t vector_type,
+    const loom_vector_packet_memory_t* memory,
+    const loom_vector_packet_shape_t* shape,
+    loom_vector_packet_load_partition_t partition,
     loom_vector_packet_load_plan_t** out_plan);
 
 // Consumes the retained widths and address information without source-analysis

@@ -117,11 +117,9 @@ iree_status_t iree_tokenizer_regex_compile(
     iree_host_size_t* out_dfa_size,
     iree_tokenizer_regex_compile_error_t* out_error);
 
-// Compiles a regex pattern and loads it in one call.
-//
-// This is a convenience function that compiles the pattern and immediately
-// loads the resulting DFA. Useful when you want to compile and use a pattern
-// without manually managing the intermediate binary data.
+// Compiles a regex and returns a view of the tables as they are serialized.
+// The compiler establishes the same invariants that
+// iree_tokenizer_regex_dfa_load checks when admitting an external binary.
 //
 // |pattern| is the regex pattern to compile.
 // |flags| controls compilation behavior.
@@ -138,6 +136,21 @@ iree_status_t iree_tokenizer_regex_compile_and_load(
     iree_string_view_t pattern, iree_tokenizer_regex_compile_flags_t flags,
     iree_allocator_t allocator, iree_tokenizer_regex_dfa_t* out_dfa,
     uint8_t** out_dfa_storage, iree_tokenizer_regex_compile_error_t* out_error);
+
+// Combines the first of several consecutive isolated splits with a later
+// split. Each split operates independently on every match and gap from the
+// preceding split. On success, replace patterns[*out_partner] with the new
+// matcher and remove patterns[0]. Intervening splits keep their order.
+//
+// Returns OK with *out_partner = 0 and empty outputs if equivalence cannot
+// be proved or the combined table would exceed the compiler's limits. The
+// inputs remain borrowed. The result has the same ownership as the output
+// of iree_tokenizer_regex_compile_and_load.
+iree_status_t iree_tokenizer_regex_try_combine_isolated(
+    const iree_tokenizer_regex_dfa_t* const* patterns,
+    iree_host_size_t pattern_count, iree_allocator_t allocator,
+    iree_host_size_t* out_partner, iree_tokenizer_regex_dfa_t* out_dfa,
+    uint8_t** out_dfa_storage);
 
 #ifdef __cplusplus
 }  // extern "C"

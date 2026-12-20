@@ -42,8 +42,8 @@ typedef struct loom_target_legalizer_provider_t
 
 typedef enum loom_target_legalization_mode_e {
   // Opportunistic legalization. Unsupported ops can be left for a later run.
-  // Multidimensional vector extract/insert accesses retain their logical bank
-  // structure for unrolling and boundary projection before final legalization.
+  // Extracts and inserts retain logical slots in multidimensional vectors
+  // and vectors carried by loops marked for unrolling.
   LOOM_TARGET_LEGALIZATION_MODE_EAGER = 0,
   // Final legalization. Remaining unsupported ops must be diagnosed by the
   // caller after the rewrite fixed point.
@@ -170,6 +170,8 @@ typedef struct loom_target_legalization_context_t {
   loom_target_wide_division_strategy_t wide_division_strategy;
   // Source value facts visible to legalizers.
   const loom_value_fact_table_t* fact_table;
+  // Shared proof for rules that require a full set of subgroup lanes.
+  const struct loom_control_participation_t* subgroup_participation;
   // Analyzed view-region table visible to legalizers.
   const loom_view_region_table_t* view_regions;
   // Immutable-snapshot owner for legalizers requiring function analyses.

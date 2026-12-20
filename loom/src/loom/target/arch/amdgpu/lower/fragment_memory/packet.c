@@ -1310,14 +1310,12 @@ bool loom_amdgpu_fragment_memory_select_fp8_load_decode_plan(
                       : LOOM_AMDGPU_FP8_16BIT_CAPABILITY_IDENTITY_E8M0_PK8_BF16;
   }
 
-  if (result_is_f16) {
-    loom_amdgpu_fp8_native_descriptor_refs_t native_refs = {0};
-    if (descriptor_set != NULL &&
+  if (result_is_f16 && descriptor_set) {
+    const loom_amdgpu_fp8_native_descriptor_refs_t* refs =
         loom_amdgpu_fp8_native_descriptor_refs(plan->descriptor_source_format,
-                                               LOOM_SCALAR_TYPE_F16,
-                                               &native_refs) &&
-        native_refs.pair != LOOM_AMDGPU_DESCRIPTOR_REF_NONE &&
-        loom_amdgpu_descriptor_set_has_ref(descriptor_set, native_refs.pair)) {
+                                               LOOM_SCALAR_TYPE_F16);
+    if (refs &&
+        loom_amdgpu_descriptor_set_has_ref(descriptor_set, refs->pair)) {
       capabilities |= LOOM_AMDGPU_FP8_16BIT_CAPABILITY_NATIVE_F16_PAIR;
     }
   }
@@ -1333,7 +1331,10 @@ bool loom_amdgpu_fragment_memory_select_fp8_load_decode_plan(
 
   loom_amdgpu_fp8_decode_action_t fp8_load_decode = {0};
   if (plan->fp8_load_scale_source != LOOM_VALUE_ID_INVALID) {
-    if (has_scalef32_descriptor) {
+    if (has_scalef32_descriptor &&
+        loom_amdgpu_fp8_classify_f32_scale(fact_table,
+                                           plan->fp8_load_scale_source) !=
+            LOOM_AMDGPU_FP8_SCALE_MULTIPLY) {
       fp8_load_decode = (loom_amdgpu_fp8_decode_action_t){
           .kind = LOOM_AMDGPU_FP8_DECODE_ACTION_KIND_SCALEF32_BF16_PAIR,
           .value_flags = decode_value_flags,

@@ -586,12 +586,12 @@ ERR_STRUCTURE_036 = ErrorDef(
     ),
 )
 
-# ERR_STRUCTURE_038: Barrier control is not uniform at its execution scope.
+# ERR_STRUCTURE_038: Collective control is not uniform at its execution scope.
 ERR_STRUCTURE_038 = ErrorDef(
     domain=ErrorDomain.STRUCTURE,
     code=38,
     severity=Severity.ERROR,
-    summary="Barrier control is not uniform at its execution scope.",
+    summary="Collective control is not uniform at its execution scope.",
     message=(
         "'{op_name}' requires {required_uniform_scope}-uniform "
         "{control_kind} '{control_value}' "
@@ -607,8 +607,8 @@ ERR_STRUCTURE_038 = ErrorDef(
         ErrorParam("control_distribution", ParamKind.STRING),
     ),
     fix_hint=(
-        "Move the barrier outside insufficiently uniform control or make every "
-        "invocation in the barrier scope take the same control path"
+        "Move the collective before partial exits and outside divergent branches, "
+        "or ensure every invocation in its scope takes the same path"
     ),
 )
 
@@ -1099,13 +1099,13 @@ ERR_STRUCTURE_066 = ErrorDef(
     ),
 )
 
-# ERR_STRUCTURE_067: Region owner does not match its containing operation.
+# ERR_STRUCTURE_067: Region does not identify its slot in the owner.
 ERR_STRUCTURE_067 = ErrorDef(
     domain=ErrorDomain.STRUCTURE,
     code=67,
     severity=Severity.ERROR,
-    summary="Region owner does not match its containing operation.",
-    message="'{op_name}' region {region_index} records a different owner",
+    summary="Region owner or slot does not match its containing operation.",
+    message="'{op_name}' region {region_index} records a different owner or slot",
     params=(
         ErrorParam("op_name", ParamKind.STRING),
         ErrorParam("region_index", ParamKind.U32),

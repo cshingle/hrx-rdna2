@@ -622,6 +622,10 @@ TEST_F(ViewRegionsTest, ProvesDisjointReadAndWriteViewsInOneSlab) {
   EXPECT_EQ(read_region->end_byte_offset.constant, 64);
   EXPECT_TRUE(loom_symbolic_expr_is_constant(&write_region->begin_byte_offset));
   EXPECT_EQ(write_region->begin_byte_offset.constant, 128);
+  EXPECT_EQ(write_region->begin_value_id, one_hundred_twenty_eight);
+  loom_symbolic_expr_summary_t summary;
+  EXPECT_FALSE(loom_symbolic_expr_context_try_lookup_summary(
+      table.expression_context, one_hundred_twenty_eight, &summary));
 
   bool no_overlap = false;
   IREE_ASSERT_OK(loom_view_regions_prove_no_overlap(&table, read_region,
@@ -694,6 +698,82 @@ INSTANTIATE_TEST_SUITE_P(
                       LOOM_VALUE_FACT_MEMORY_SPACE_DESCRIPTOR,
                       LOOM_VALUE_FACT_MEMORY_SPACE_PRIVATE,
                       LOOM_VALUE_FACT_MEMORY_SPACE_WORKGROUP));
+
+enum class WhileEffect {
+  kReadOnly,
+  kPriorStore,
+  kBodyStore,
+  kBodyAcquire,
+  kBodyUnknown,
+};
+
+class WhileEntryReadTest : public ViewRegionsTest,
+                           public ::testing::WithParamInterface<WhileEffect> {};
+
+TEST_P(WhileEntryReadTest, ConditionObservesEffectsFromPreviousIterations) {
+  const WhileEffect effect = GetParam();
+  const loom_value_id_t source = DefineBufferArg();
+  const loom_value_id_t input = BuildView(source);
+  const loom_value_id_t output = BuildView(DefineBufferArg());
+  const loom_value_id_t enter = DefineScalarArg(LOOM_SCALAR_TYPE_I1);
+  const loom_value_id_t repeat = DefineScalarArg(LOOM_SCALAR_TYPE_I1);
+  loom_op_t* initial = BuildVectorLoad(input);
+  if (effect == WhileEffect::kPriorStore) {
+    BuildVectorStore(loom_vector_load_result(initial), output);
+  }
+
+  const loom_type_t payload_type = VectorType1D(4);
+  loom_op_t* loop = nullptr;
+  IREE_ASSERT_OK(loom_scf_while_build(&builder_, &enter, 1, nullptr,
+                                      &payload_type, 1, nullptr, 0,
+                                      LOOM_LOCATION_UNKNOWN, &loop));
+  loom_builder_ip_t saved =
+      loom_builder_enter_region(&builder_, loop, loom_scf_while_before(loop));
+  loom_op_t* read = BuildVectorLoad(input);
+  const loom_value_id_t condition =
+      loom_region_entry_arg_id(loom_scf_while_before(loop), 0);
+  const loom_value_id_t value = loom_vector_load_result(read);
+  loom_op_t* op = nullptr;
+  IREE_ASSERT_OK(loom_scf_condition_build(&builder_, condition, &value, 1,
+                                          LOOM_LOCATION_UNKNOWN, &op));
+  loom_builder_restore(&builder_, saved);
+  saved =
+      loom_builder_enter_region(&builder_, loop, loom_scf_while_after(loop));
+  if (effect == WhileEffect::kBodyStore) {
+    BuildVectorStore(loom_region_entry_arg_id(loom_scf_while_after(loop), 0),
+                     output);
+  } else if (effect == WhileEffect::kBodyAcquire) {
+    IREE_ASSERT_OK(loom_buffer_fence_build(&builder_, LOOM_ATOMIC_SCOPE_SYSTEM,
+                                           LOOM_ATOMIC_ORDERING_ACQUIRE,
+                                           LOOM_LOCATION_UNKNOWN, &op));
+  } else if (effect == WhileEffect::kBodyUnknown) {
+    IREE_ASSERT_OK(loom_test_clause_copy_build(&builder_, source, source,
+                                               LOOM_LOCATION_UNKNOWN, &op));
+  }
+  IREE_ASSERT_OK(
+      loom_scf_yield_build(&builder_, &repeat, 1, LOOM_LOCATION_UNKNOWN, &op));
+  loom_builder_restore(&builder_, saved);
+  loom_op_t* final = BuildVectorLoad(input);
+  BuildVectorStore(loom_scf_while_results(loop).values[0], output);
+
+  loom_value_fact_table_t facts = {};
+  ComputeFacts(&facts);
+  loom_view_region_table_t table = {};
+  Analyze(&facts, &table);
+  EXPECT_FALSE(AccessIsStable(&table, input));
+  EXPECT_TRUE(loom_view_region_table_reads_entry_contents(&table, initial));
+  EXPECT_EQ(loom_view_region_table_reads_entry_contents(&table, read),
+            effect == WhileEffect::kReadOnly);
+  EXPECT_EQ(loom_view_region_table_reads_entry_contents(&table, final),
+            effect == WhileEffect::kReadOnly);
+}
+
+INSTANTIATE_TEST_SUITE_P(ViewRegions, WhileEntryReadTest,
+                         ::testing::Values(WhileEffect::kReadOnly,
+                                           WhileEffect::kPriorStore,
+                                           WhileEffect::kBodyStore,
+                                           WhileEffect::kBodyAcquire,
+                                           WhileEffect::kBodyUnknown));
 
 TEST_F(ViewRegionsTest, RawByteLoadsRetainEntryContents) {
   const loom_value_id_t buffer = DefineBufferArg();
@@ -1399,6 +1479,39 @@ TEST_F(ViewRegionsTest, PrecomputesReusedMemoryIndexExpression) {
       table.expression_context, unrelated_index, &unrelated_summary));
 }
 
+TEST_F(ViewRegionsTest, UnsolvedViewsRetainTheirExplicitOffsets) {
+  const auto buffer = DefineBufferArg();
+  const auto offset = DefineOffsetArg();
+  const auto layout = BuildDenseLayout();
+  const auto constant = loom_index_constant_result(BuildOffsetConstant(128));
+  loom_op_t* fixed = nullptr;
+  IREE_ASSERT_OK(loom_buffer_view_build(&builder_, buffer, constant,
+                                        ViewType1D(4, layout),
+                                        LOOM_LOCATION_UNKNOWN, &fixed));
+  loom_op_t* varying = nullptr;
+  IREE_ASSERT_OK(loom_buffer_view_build(&builder_, buffer, offset,
+                                        ViewType1D(4, layout),
+                                        LOOM_LOCATION_UNKNOWN, &varying));
+  loom_value_fact_table_t facts;
+  IREE_ASSERT_OK(loom_value_fact_table_initialize(&facts, &analysis_arena_, 0));
+  loom_type_registry_configure_fact_context(&facts.context);
+  IREE_ASSERT_OK(loom_value_fact_table_define(&facts, constant,
+                                              loom_value_facts_exact_i64(128)));
+  loom_view_region_table_t table;
+  Analyze(&facts, &table);
+
+  const loom_view_region_t* region = nullptr;
+  ASSERT_TRUE(loom_view_region_table_try_lookup(
+      &table, loom_buffer_view_result(fixed), &region));
+  EXPECT_TRUE(loom_symbolic_expr_is_constant(&region->begin_byte_offset));
+  EXPECT_EQ(region->begin_byte_offset.constant, 128);
+  ASSERT_TRUE(loom_view_region_table_try_lookup(
+      &table, loom_buffer_view_result(varying), &region));
+  EXPECT_FALSE(loom_value_facts_is_exact(region->begin_byte_offset.facts));
+  ASSERT_EQ(region->begin_byte_offset.term_count, 1u);
+  EXPECT_EQ(region->begin_byte_offset.terms[0].value_id, offset);
+}
+
 TEST_F(ViewRegionsTest, ProvesCarrierSafeSymbolicOffsetCancellation) {
   loom_value_id_t buffer = DefineBufferArg();
   loom_value_id_t raw_base_offset = DefineOffsetArg();
@@ -1459,6 +1572,10 @@ TEST_F(ViewRegionsTest, ProvesCarrierSafeSymbolicOffsetCancellation) {
             raw_base_offset);
   EXPECT_EQ(second_region->begin_byte_offset.constant, 64);
 
+  EXPECT_TRUE(loom_view_region_intervals_are_disjoint(&table, first_region,
+                                                      second_region));
+  EXPECT_TRUE(loom_view_region_intervals_are_disjoint(&table, second_region,
+                                                      first_region));
   bool no_overlap = false;
   IREE_ASSERT_OK(loom_view_regions_prove_no_overlap(
       &table, first_region, second_region, &no_overlap));
@@ -1511,6 +1628,8 @@ TEST_F(ViewRegionsTest, ProvesDisjointnessAcrossPotentialOffsetWrap) {
   // Linear order is unavailable across the wrap boundary, but the retained
   // carrier congruence still proves that two 64-byte regions separated by 64
   // bytes cannot overlap.
+  EXPECT_TRUE(loom_view_region_intervals_are_disjoint(&table, first_region,
+                                                      second_region));
   EXPECT_TRUE(no_overlap);
 }
 
@@ -1551,6 +1670,10 @@ TEST_F(ViewRegionsTest, KeepsOverlappingAndDifferentRootViewsConservative) {
   IREE_ASSERT_OK(loom_view_region_table_get(
       &table, loom_buffer_view_result(other_root_view_op), &other_root_region));
 
+  EXPECT_FALSE(loom_view_region_intervals_are_disjoint(&table, first_region,
+                                                       overlapping_region));
+  EXPECT_FALSE(loom_view_region_intervals_are_disjoint(&table, first_region,
+                                                       other_root_region));
   bool no_overlap = true;
   IREE_ASSERT_OK(loom_view_regions_prove_no_overlap(
       &table, first_region, overlapping_region, &no_overlap));

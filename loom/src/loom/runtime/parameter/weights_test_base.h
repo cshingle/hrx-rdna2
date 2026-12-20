@@ -50,12 +50,6 @@ iree_hal_pool_t* WeightConsumerPool();
 // Fixed purchases share the real device group's allocation limits.
 loom_runtime_pool_t* FixedWeightPool();
 
-// Elastic cases select their slab geometry and own the constrained pool.
-iree_status_t AllocateElasticWeightPool(loom_runtime_device_t* device,
-                                        uint64_t slab_size,
-                                        uint64_t memory_limit,
-                                        loom_runtime_pool_t** out_pool);
-
 // Models the loader's owner turn: submit private policy/JIT preparation
 // and return so that the same sole worker can execute the accepted work.
 struct loom_runtime_test_weight_preparation_t {
@@ -321,8 +315,9 @@ class WeightsTest : public ::testing::TestWithParam<bool> {
     }
     IREE_ASSERT_OK(loom_runtime_pool_free(storage_owner_));
     storage_owner_ = nullptr;
-    IREE_ASSERT_OK(AllocateElasticWeightPool(device_owner_, SlabSize(),
-                                             memory_limit, &storage_owner_));
+    IREE_ASSERT_OK(loom_runtime_test_pool_allocate_elastic(
+        device_owner_, loom_runtime_device_transfer_queue(device_owner_),
+        SlabSize(), memory_limit, &storage_owner_));
   }
 
   iree_status_t AllocateBank(const loom_cmd_program_t* program,
@@ -563,14 +558,21 @@ class WeightsTest : public ::testing::TestWithParam<bool> {
     return {program, root, &buffers_[stage_index][root.fixed_buffer_index]};
   }
 
+  loom_runtime_weight_placement_t DevicePlacement() {
+    return {
+        .fixed = loom_runtime_pool_fixed_source(storage_owner_),
+        .pool = pool_,
+        .geometry = loom_runtime_pool_weight_geometry(storage_owner_),
+        .arena = arena_,
+    };
+  }
+
   iree_status_t BindRoots(loom_runtime_storage_load_t* load,
                           iree_host_size_t shared_count,
                           iree_host_size_t root_count,
                           const loom_runtime_weight_root_t* roots) {
     return loom_runtime_weights_allocate(
-        device_, transfer_, dispatch_,
-        loom_runtime_pool_fixed_source(storage_owner_), &load->bindings, pool_,
-        loom_runtime_pool_weight_geometry(storage_owner_), arena_,
+        device_, transfer_, dispatch_, DevicePlacement(), &load->bindings,
         loom_runtime_pool_workspace(storage_owner_), shared_count, root_count,
         roots, host_allocator_, &plans_[plan_count_++]);
   }

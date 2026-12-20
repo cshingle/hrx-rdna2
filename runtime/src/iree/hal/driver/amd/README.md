@@ -168,18 +168,27 @@ operations, at the cost of occupying a CPU core while polling. It can improve
 request throughput and energy per request, but long GPU operations may consume
 more CPU without completing faster. Idle devices can sleep.
 
-`code_publication_timeout_ms` bounds each synchronous code publication
-(default 60,000 ms). The loader establishes one absolute deadline before host
-publication and carries it across every native upload chunk. While accepted
-work remains pending, native events are treated as wake hints and authoritative
-retirement is rechecked after waits of at most five milliseconds. On a USER
-queue, if the completion word is still pending when a wait expires, the loader
-also checks native queue status for faults. When available, failure reports
-include the last producer and consumed indices in PM4 DWORDs or AQL packets. Ring
-consumption alone cannot prove the code is ready. A native failure or deadline
-expiry fails the device and preserves the target allocation until native
-execution is proven stopped. The loader never resubmits an accepted command.
-Setting zero permits only the immediate retirement observation after submission.
+`code_publication_timeout_ms` sets the wait budget for publishing one
+executable image (default 60,000 ms). Concurrent loads share a private
+command buffer and completion signal. Application queues do not use either.
+One deadline covers flushing host writes, waiting to use the command buffer,
+and publishing every chunk of the image.
+
+- If the deadline expires waiting for the buffer or before the next chunk
+  is submitted, only that load fails. Any earlier chunks have retired.
+- If a command has been accepted and the driver cannot confirm completion,
+  the device fails and holds the target allocation until native execution
+  stops. The loader never resubmits an accepted command.
+- Zero requests an immediate attempt. A busy buffer fails only that load.
+  With an idle buffer the loader submits and checks retirement without waiting.
+  An unretired command still fails the device.
+
+A deadline cannot interrupt a native call in progress. For accepted work,
+the loader rechecks retirement after event waits of at most five milliseconds.
+If a USER queue's completion word is still pending when a wait expires, the
+loader also checks for native queue faults. Failure reports include the last
+producer and consumed indices when available, in PM4 DWORDs or AQL packets.
+Ring consumption alone cannot prove the code is ready.
 
 Each materialized device retains the fabric independently. Releasing the
 registry and driver leaves those devices operational. The fabric owns the native
@@ -336,11 +345,29 @@ layouts; requesting a runtime service does not instrument an ordinary HSACO.
 Loading an executable requiring an unprovisioned service fails explicitly.
 
 Reports reach the supplied `event_sink`, with executable and source-site identity
-retained through delivery. The default sink discards events; applications can
-select `iree_hal_device_event_sink_stderr()` or provide their own callback. The
-existing completion worker drains the shared channel. There is no additional
-feedback thread. Assertion reports preserve the existing diagnostic behavior;
-they do not automatically fail submissions.
+retained through delivery. The default sink discards events. Applications can
+select `iree_hal_device_event_sink_stderr()` or provide their own callback.
+Assertion reports do not automatically fail submissions.
+
+The completion worker and active waiters share one feedback source. It delivers
+reports in reservation order and lends each packet to the sink until the
+callback returns. Other callers can retire independent queues during delivery.
+The callback runs synchronously on the thread consuming the reports. It must
+return promptly and cannot reenter the originating device.
+
+An executable with an `iree_feedback_config` global can produce reports.
+Before publishing successful completion of such a dispatch or a recording
+containing one, the queue waits for the reports and drops visible at native
+completion. The channel is shared, so that prefix may include reports from
+other queues. Later reservations cannot extend the wait. Ordinary dispatches,
+copies, and barriers have no feedback dependency of their own.
+
+If a native wait fails, the completion worker delivers the contiguous reports
+already published in host memory before notifying the queues of the failure.
+The native error remains the cause of device loss under either report policy.
+The worker stops at an unfinished record. After producers retire, teardown
+delivers any remaining published prefix before releasing source metadata.
+Device loss can still interrupt a shader before it publishes a report.
 
 ASAN defaults to `report-only`; TSAN defaults to `fail-device`. Both policies are
 selectable through the URI parameters above. A fail-device report propagates
@@ -349,18 +376,25 @@ notification does not cancel already-issued native work or certify its resource
 retirement. Pools and caller-owned backing must still outlive their users.
 
 ASAN maintains sparse address shadows, allocation redzones, and freed-backing
-quarantine. TSAN maintains per-queue workgroup shadows and immutable executable
-placements, including when a recorded command buffer runs on different queues.
+quarantine. TSAN reserves one shadow arena per dispatch-capable queue. The
+default is 512 MiB per queue. The `tsan_shadow_size` URI parameter sets the
+budget in bytes. Each instrumented executable has a placement for each such
+queue so that a shared recording uses the executing queue's arena. Transfer-only
+queues such as SDMA need neither an arena nor a copy of the executable.
+
 Shadow-slot reuse inserts execution joins before prior users can be overwritten.
-Sanitizer shadows use local storage when available and qualified system storage
-on devices without a separate local heap. Ordinary devices allocate none of this
-sanitizer state.
+Releasing an acquired queue closes it to new image placements. Its existing
+placements and shadow remain valid through native stop. The allocation worker
+then frees the backing while the completion worker retires other queues. Device
+destruction joins these releases. Sanitizer shadows use local storage when
+available and qualified system storage on devices without a separate local heap.
+Ordinary devices allocate none of this sanitizer state.
 
 GPU ASAN is unsupported when the host runtime is built with CPU ThreadSanitizer:
 their large virtual-address reservations compete for the same process address
 space. Device creation rejects that combination before provisioning GPU sanitizer
 resources. CPU ThreadSanitizer can still exercise ordinary GPU execution and GPU
-TSAN, whose workgroup shadows use bounded per-queue allocations.
+TSAN, whose workgroup shadows use bounded allocations.
 
 The shared producer requires native shader-triggered events. The current Windows
 provider exposes submission completion but lacks that shader event producer, so

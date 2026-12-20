@@ -129,7 +129,6 @@ typedef uint32_t loom_movement_rejection_flags_t;
 #define LOOM_MOVEMENT_REJECTION_CACHE_POLICY ((uint32_t)1u << 7)
 #define LOOM_MOVEMENT_REJECTION_CLUSTER_SHAPE ((uint32_t)1u << 8)
 #define LOOM_MOVEMENT_REJECTION_CLUSTER_PARTICIPANTS ((uint32_t)1u << 9)
-#define LOOM_MOVEMENT_REJECTION_CLUSTER_CONTROL ((uint32_t)1u << 10)
 #define LOOM_MOVEMENT_REJECTION_CLUSTER_SOURCE_AGREEMENT ((uint32_t)1u << 11)
 #define LOOM_MOVEMENT_REJECTION_CLUSTER_DEST_AGREEMENT ((uint32_t)1u << 12)
 #define LOOM_MOVEMENT_REJECTION_CLUSTER_PREDICATE ((uint32_t)1u << 13)
@@ -284,6 +283,13 @@ iree_status_t loom_movement_analysis_initialize(
 // Pre-analyzes all view regions reachable from the analysis value domain.
 iree_status_t loom_movement_analysis_analyze(
     loom_movement_analysis_t* analysis);
+
+// Returns the byte length of an ordinary vector footprint when consecutive
+// lanes in logical order occupy consecutive elements in storage. Returns zero
+// for an empty, noncontiguous, or unproven footprint. The origin is separate.
+int64_t loom_movement_contiguous_vector_byte_length(
+    const loom_fact_context_t* context, const loom_module_t* module,
+    loom_type_t view_type, loom_type_t vector_type);
 
 // Returns true when op_kind is represented by the async movement table.
 bool loom_movement_op_kind_is_async(loom_op_kind_t op_kind);

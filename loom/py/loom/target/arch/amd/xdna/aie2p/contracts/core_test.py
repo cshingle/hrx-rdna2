@@ -15,9 +15,6 @@ from loom.dialect.scalar import conversion as scalar_conversion
 from loom.dialect.scf import defs as scf
 from loom.dialect.vector import defs as vector
 from loom.dialect.view import defs as view
-from loom.target.arch.amd.xdna.aie2p.contracts.core import (
-    _I16_ELEMENTWISE_MULTIPLY_CONTROL,
-)
 from loom.target.arch.amd.xdna.aie2p.contracts.core_contract import (
     AIE2P_CORE_CONTRACT_FRAGMENT,
 )
@@ -695,10 +692,7 @@ def test_core_contract_closes_scalar_and_vector_families() -> None:
         "amd.xdna.aie2p.state.saturation.immediate",
         "amd.xdna.aie2p.narrow.trunc.signed.i16x32",
     ]
-    assert _I16_ELEMENTWISE_MULTIPLY_CONTROL == 0x35A
-    assert vector_multiply.emit[0].immediates == {
-        "i": _I16_ELEMENTWISE_MULTIPLY_CONTROL
-    }
+    assert vector_multiply.emit[0].immediates == {"i": 0x35A}
     assert vector_multiply.emit[1].immediates == {"i": 0}
     assert vector_multiply.emit[3].immediates == {"i": 0}
     assert vector_multiply.emit[4].immediates == {"i": 1}
@@ -772,22 +766,12 @@ def test_core_contract_closes_scalar_and_vector_families() -> None:
                 expected_keys.append("amd.xdna.aie2p.add.no-carry.i32")
             assert [emit.descriptor.key for emit in rule.emit] == expected_keys
 
-    bitunpack_rules = [
-        rule
+    nibble_unpacks = {
+        rule.descriptor.key: rule
         for rule in rules
         if rule.source_op in (vector.vector_bitunpacku, vector.vector_bitunpacks)
-    ]
-    expected_bitunpack_keys = {
-        (
-            f"amd.xdna.aie2p.unpack.{source_kind}4x{source_lane_count * 2}.to."
-            f"{source_kind}8x{source_lane_count * 2}.configured"
-        )
-        for source_kind in ("u", "s")
-        for source_lane_count in (32, 64)
+        and Guard.i64_range("width", 4, 4) in rule.guards
     }
-    assert {rule.descriptor.key for rule in bitunpack_rules} == (
-        expected_bitunpack_keys
-    )
     for source_op, source_kind in (
         (vector.vector_bitunpacku, "u"),
         (vector.vector_bitunpacks, "s"),
@@ -798,11 +782,7 @@ def test_core_contract_closes_scalar_and_vector_families() -> None:
                 f"amd.xdna.aie2p.unpack.{source_kind}4x{result_lane_count}.to."
                 f"{source_kind}8x{result_lane_count}.configured"
             )
-            rule = next(
-                rule
-                for rule in bitunpack_rules
-                if rule.descriptor.key == descriptor_key
-            )
+            rule = nibble_unpacks[descriptor_key]
             assert rule.source_op is source_op
             emits = list(rule.emit)
             source_field = "source"
@@ -1139,6 +1119,7 @@ def test_core_contract_closes_scalar_and_vector_families() -> None:
         "amd.xdna.aie2p.splat.i32x16",
         "amd.xdna.aie2p.splat.i32x16",
         "amd.xdna.aie2p.splat.i32x16",
+        "amd.xdna.aie2p.splat.i32x16",
         "amd.xdna.aie2p.cmp.lt.unsigned.i8x64",
     ]
     assert [
@@ -1155,6 +1136,7 @@ def test_core_contract_closes_scalar_and_vector_families() -> None:
         ("f32", "f32"),
         ("index", "index"),
         ("offset", "offset"),
+        ("i32", "i32"),
         ("f32", "f32"),
         ("i1", "i1"),
     ]

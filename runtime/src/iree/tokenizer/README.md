@@ -31,11 +31,11 @@ request's memory budget. Exhaustion fails explicitly without changing tokens.
   caller-provided. Unfinished segments, explicit BPE symbols, exact Unigram
   paths, and fused unknown spellings can outgrow inline storage; their workspace
   uses the encoder's allocator and survives reset. Deinitialization releases it.
-- **Stable model offsets**: Token spans use logical transformed-input bytes,
-  independent of ring wrap or reclamation. Byte-fallback tokens share the span
-  of the selected unknown piece. Recovering original-input coordinates through
-  length-changing normalization requires source maps from those transforms;
-  the model's byte positions alone do not provide that mapping.
+- **Stable model offsets** use logical positions in transformed text,
+  independent of buffer compaction or growth. Each unmerged BPE byte fallback
+  covers one byte. Unigram assigns each fallback ID the span of the selected
+  unknown piece. [Original-input coordinates](#offset-tracking) also require
+  source maps from length-changing transformations.
 - **HuggingFace formats**: Loads vocabulary, normalization, segmentation,
   model, decoder, and post-processing configuration from `tokenizer.json`.
 - **Tiktoken formats** load ranked byte strings and reconstruct BPE merge
@@ -102,7 +102,7 @@ input size and the runner.
                 v                                 │
  ┌──────────────────────────────┐                 │
  │ Transform buffer             │                 │
- │ (ring of normalized bytes)   │                 │
+ │ (contiguous text window)     │                 │
  └──────────────┬───────────────┘                 │
                 v                                 │
  ┌──────────────────────────────┐                 │
@@ -138,7 +138,14 @@ Metaspace can prefix every piece, just the piece opening the sequence, or
 none. Feed boundaries and output capacity never restart that decision.
 Only a tokenizer with piece normalization needs a separate window for
 unmodified normalized bytes. Otherwise matching and segmentation share
-the transform ring.
+the transform buffer.
+
+In a pre-tokenizer sequence, each split applies independently to the
+segments produced by the previous stage. For example, a digit split can
+let a later word split process a long passage with no digits as it arrives.
+The word splitter retains its position until the digit splitter closes the
+segment. A break between feeds cannot finish a partial delimiter or restart
+a pattern anchored at the beginning of a segment.
 
 For a Hugging Face ByteLevel pre-tokenizer, the segmenter handles the
 optional regex split. The BPE model indexes each ByteLevel spelling by its
@@ -224,9 +231,11 @@ User                    Tokenizer                 Pipeline Stages
 - **Batched pull model.** The encoder can queue 64 segments between the
   segmenter and model. A decoder without predecoded tables batches vocabulary
   lookups (64 strings by default). Both amortize calls between stages.
-- **Ring buffer transform.** Normalized bytes flow through a power-of-two
-  ring. Its second half mirrors bytes at a wrap so the segmenter and model
-  can read a contiguous span without moving the rest of the input.
+- **Sliding transform window.** The segmenter and model borrow contiguous
+  text. Up to half the allocation can be live. After both readers release
+  at least half the buffer, the encoder moves the remaining suffix to the
+  start. Each move copies at most as many bytes as were just released.
+  Reading the same text in multiple batches requires no further copies.
 - **Compact vocabulary.** Sealing packs the spelling bytes, ID-indexed
   records, optional scores, and spelling index into one allocation and
   releases the builder's spare capacity. Each index slot stores the ID and
@@ -238,14 +247,24 @@ User                    Tokenizer                 Pipeline Stages
 
 ### Algorithmic Efficiency
 
-- **BPE**: Canonical merge histories compiled once at model construction
-  validate adjacent token boundaries during complete-word backtracking.
-  Repeated words use a bounded cache. Explicit initial-symbol merging uses a
-  rank-ordered heap with stable symbol indices and O(n log n) work per segment.
-  Its workspace borrows fixed state storage for small segments and grows within
-  the limits of its position indices and allocator for larger ones. BPE waits
-  for complete segments because merge-priority chains can affect the first
-  token from arbitrarily far away.
+- **BPE** compiles canonical merge histories at model construction and uses
+  them to validate token boundaries during complete-word backtracking.
+  With word caching enabled, each encoder retains recent spellings and
+  their complete token IDs across resets in about 24 KiB of fixed storage.
+  Short single-token words fit in the index. Longer records share a ring.
+  Oversized records and requests for byte offsets bypass the cache.
+  A word larger than the backtrack stack can reuse it in overlapping windows.
+  Before publishing a prefix, BPE checks that no possible next token can
+  cause a merge across the boundary. When it cannot prove a boundary, it
+  merges the remaining input explicitly.
+  Explicit initial-symbol merging uses a rank-ordered heap with stable
+  symbol indices and O(n log n) work per segment. Each merged token covers
+  a run of initial symbols. The first and last slots record its length so
+  a merge can find both neighboring runs without moving them. The workspace
+  borrows fixed state storage for small segments. Its size bound includes
+  extra ByteLevel and suffix symbols only when byte fallback is enabled.
+  BPE waits for complete segments because merge-priority chains can
+  affect the first token from arbitrarily far away.
 - **Unigram**: F64 Viterbi paths retain one best predecessor per future end.
   Only prefixes shared by every surviving path can publish before a segment
   ends. Vocabulary width bounds the frontier and input lookahead; unresolved
@@ -267,7 +286,7 @@ grows only when unresolved input or model state exceeds inline space:
 | Encode state | Configuration-dependent | Pipeline stages, model frontier, and inline workspace |
 | Unigram workspace | Input-dependent | Live ambiguous paths and fused unknown text; caller allocator |
 | Initial transform buffer | Caller-selected | Recommended size capped at 16 KiB by default |
-| Transform overflow | Input-dependent | Half usable ring capacity; retained across resets |
+| Transform overflow | Input-dependent | Logical capacity is half the allocation, retained across resets |
 | BPE symbol overflow | Input-dependent | Retained across complete segments and resets; no upfront reservation |
 | Decode state | Configuration-dependent | Token decoder state, optional text transform, and a retained edge sized from the vocabulary |
 | Tokenizer (shared) | Varies | Vocabulary + merge table + regex DFA |
@@ -283,7 +302,7 @@ Transform and BPE symbol overflow grow through the caller's workspace allocator
 without an independent memory quota. An allocator may impose a request budget;
 its failure propagates without inventing a segment boundary or changing the
 token sequence. BPE symbols retain 32-bit positions, and allocation sizes must
-fit the host representation. A ring growth temporarily retains both old and new
+fit the host representation. Buffer growth temporarily retains both old and new
 storage while copying live bytes.
 
 ### Composability with Streaming Workflows
@@ -316,14 +335,25 @@ Incremental input and output have independent ownership:
 
 ### Normalizers
 
-NFC, NFD, NFKD, lowercase, strip, strip accents, BERT normalization,
+NFC, NFD, NFKC, NFKD, lowercase, strip, strip accents, BERT normalization,
 precompiled (HuggingFace format), prepend, replace, regex replace, sequences
 of the above.
+
+The four Unicode forms use Unicode 17.0. Canonical ordering can move a
+new mark ahead of one in the previous chunk, even when the earlier mark
+was part of a precomposed character. The stream holds the unfinished
+sequence in caller storage. More than 63 consecutive nonstarters after
+decomposition return `RESOURCE_EXHAUSTED`. No joiners are inserted.
 
 BERT's normalizer can surround CJK ideographs with spaces. Its text
 cleanup and accent stripping use the Unicode 8.0 assignments from
 Hugging Face's `unicode_categories` dependency. Unassigned characters
-survive cleanup and can produce an unknown token.
+survive cleanup and can produce an unknown token. With accent stripping,
+BERT orders the cleaned text using Unicode 17.0 NFD and removes nonspacing
+marks. It keeps the last 30 surviving nonstarters in canonical order.
+Discarded accents and already ordered runs have no length limit. A later
+mark that must move ahead of an already emitted mark returns
+`RESOURCE_EXHAUSTED`.
 
 ### Segmenters (Pre-tokenizers)
 
@@ -397,7 +427,10 @@ each spelling before or after normalization as requested. Each index covers
 every possible first byte and shares common prefixes in a compressed radix
 tree. An open input window can borrow a viable spelling from the index while
 waiting for enough bytes to choose the longest match. Each matching spelling
-can contain up to 255 bytes after any normalization.
+can contain up to 255 bytes after any normalization. If the winning entry has
+no longer extension, word constraint, or whitespace stripping, adjacent copies
+can share one match decision. The encoder checks their bytes in place and
+emits as many IDs as fit in the current output.
 
 The **[tiktoken loader](format/tiktoken/tiktoken.h)** reads the BPE vocabulary
 format used by GPT-4, GPT-4o, GPT-3, and Codex models. A `.tiktoken` file
@@ -459,6 +492,14 @@ spans. In the ByteLevel example `x<|endoftext|>y`, the model sees `x`
 and `y` at `[0, 1)` and `[1, 2)`. The correct IDs alone cannot tell a
 caller where to highlight those tokens in the source.
 
+To locate **raw added tokens** such as media placeholders, install
+`iree_tokenizer_encode_state_observe_raw_tokens` before feeding the stream.
+The callback reports the original spelling's byte offset and the position
+of its emitted ID. Adjacent copies can arrive together. In the example
+above, the callback locates `<|endoftext|>` at byte 1 even when a feed ends
+inside its spelling. It needs no offset array and leaves tokenization
+unchanged.
+
 ### Regex Engine
 
 The regex compiler serves Hugging Face Split and Replace as well as custom
@@ -501,7 +542,7 @@ tokenizer/
     unigram.h/c          Unigram (Viterbi) model
 
   normalizer/            Codepoint transforms
-    nfc.c, nfd.c, nfkd.c, lowercase.c, strip.c, strip_accents.c,
+    unicode.c, lowercase.c, strip.c, strip_accents.c,
     bert.c, precompiled.c, prepend.c, replace.c, regex_replace.c,
     sequence.c, passthrough.c
 
@@ -980,9 +1021,9 @@ build_tools/bin/iree-bazel-fuzz --mutation-time=5 \
 The [round-trip target](tokenizer_roundtrip_fuzz.cc) compares one-shot
 and streaming token IDs, type IDs, optional spans, and decoded bytes.
 Two control bytes before the UTF-8 input select the policies, reset,
-input chunk size, initial ring size, and output credit. For example,
+input chunk size, initial transform buffer size, and output credit. For example,
 the bytes `89 00` in hex exercise a reset with template insertion,
-an 8-byte starting ring, one-byte input chunks, and zero then one
+an 8-byte starting buffer, one-byte input chunks, and zero then one
 output slot. The final count excludes mutations rejected as invalid
 UTF-8. The other integration targets also exercise malformed input.
 

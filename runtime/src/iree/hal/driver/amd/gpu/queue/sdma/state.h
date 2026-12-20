@@ -55,7 +55,7 @@ struct iree_hal_amd_gpu_sdma_queue_t {
   // Optional final-release handoff installed by device membership.
   struct {
     // Transfers the zero-reference queue to device-owned retirement.
-    bool (*fn)(void* user_data, iree_hal_queue_t* queue);
+    void (*fn)(void* user_data);
     // Stable device-owned membership slot.
     void* user_data;
   } release;
@@ -83,8 +83,6 @@ struct iree_hal_amd_gpu_sdma_queue_t {
   iree_atomic_int64_t operation_count;
   // Public acceptance is closed; internal accepted continuations still run.
   iree_atomic_int32_t closed;
-  // Device-wide failure cancels unpublished work without claiming retirement.
-  iree_atomic_int32_t failure_code;
   // Native coordinate advanced only after payload and callback retirement.
   iree_atomic_int64_t completed_epoch;
   // Cold-assigned canonical frontier namespace, borrowed from device

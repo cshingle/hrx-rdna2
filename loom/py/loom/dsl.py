@@ -1203,6 +1203,13 @@ class RegionDef:
         not permit an override. Other regions default to ONCE.
     allows_throw: A deliberate raise may terminate a block instead of its
         declared normal exit. Such a block supplies no yielded values.
+    allows_return: The enclosing callable's return may replace the local
+        terminator. EXIT regions always return to the callable, inheriting
+        its terminator when they leave the kind unspecified. Both forms
+        require OBSERVABLE_EFFECT on the owning operation.
+    yields_results: The normal terminator supplies the owning op's complete
+        result tuple. RegionBranchInterface implies this for every arm.
+        Ordered clauses declare it separately from their execution order.
     execution_target: Optional target-symbol attribute selecting an independent
         execution environment for this region. An absent attribute inherits the
         enclosing target environment; an explicit unresolved target remains
@@ -1224,6 +1231,8 @@ class RegionDef:
     execution: RegionExecution | None = None
     execution_target: str | None = None
     allows_throw: bool = False
+    allows_return: bool = False
+    yields_results: bool = False
 
 
 # ============================================================================
@@ -5823,8 +5832,16 @@ def _validate_trait_field_contracts(
     regions: tuple[RegionDef, ...],
     traits: tuple[Trait, ...],
 ) -> None:
-    """Validate trait contracts that depend on declared operand/result shape."""
+    """Validate trait contracts that depend on operands, results, or regions."""
     trait_names = {t.name for t in traits}
+    if "ObservableEffect" not in trait_names and any(
+        region.allows_return or region.execution is RegionExecution.EXIT
+        for region in regions
+    ):
+        raise ValueError(
+            f"Op '{op_name}': a region that can return from its callable "
+            "requires OBSERVABLE_EFFECT on the owning op"
+        )
     if "ValueAlias" in trait_names and (len(operands) < 1 or len(results) != 1):
         raise ValueError(
             f"Op '{op_name}': VALUE_ALIAS requires at least one operand "
@@ -6897,11 +6914,11 @@ class Op:
         target register packets while materializing its results.
     canonicalize_without_facts: Whether the canonicalization callback depends
         only on IR structure and may run before pending facts are published.
-    facts_from_operands: Whether inference depends only on complete explicit
-        operand publications, immutable IR, and the scope's target configuration,
-        and only publishes its own results. Publications include extensions and
-        retained numeric origins; execution context and independently changing
-        values are separate dependencies.
+    facts_from_operands: Whether inference depends only on the op, its types,
+        the scoped target, and inferred facts of explicit operands (including
+        extensions and numeric origins), and publishes only its own results.
+        Inference cannot observe transitive selector sets, upstream IR edits,
+        execution context, or independently changing values.
     source_function_types: Element types for which target policy can realize this
         elementwise operation with a private source function.
     invocation_input: Whether this pure zero-operand query reads a stable value
@@ -7492,6 +7509,31 @@ class Op:
     @property
     def is_terminator(self) -> bool:
         return self.has_trait("Terminator")
+
+    def region_yields_results(self, region: RegionDef) -> bool:
+        """Whether the declared normal exit supplies this op's result tuple."""
+        return region.yields_results or any(
+            isinstance(interface, RegionBranchInterface)
+            for interface in self.interfaces
+        )
+
+    @property
+    def implicit_terminator(self) -> str | None:
+        """Op the text parser may synthesize in place of an explicit exit."""
+        name = None
+        for trait in self.traits:
+            if trait.name != "ImplicitTerminator":
+                continue
+            if name is not None:
+                raise ValueError(
+                    f"Op '{self.name}' has duplicate ImplicitTerminator traits"
+                )
+            if len(trait.args) != 1:
+                raise ValueError(
+                    f"Op '{self.name}' needs one op name for ImplicitTerminator"
+                )
+            name = trait.args[0]
+        return name
 
     @property
     def is_commutative(self) -> bool:

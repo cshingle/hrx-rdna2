@@ -10,7 +10,7 @@
 #include "iree/tokenizer/piece.h"
 
 // Only streams with a piece normalizer need a window between the normalizer
-// and the transform ring. It holds a full added-token prefix (at most 255
+// and the transform buffer. It holds a full added-token prefix (at most 255
 // bytes) plus another batch, even when the prefix ends in a partial scalar.
 typedef struct iree_tokenizer_piece_state_t {
   // Logical input position of bytes[begin], used by normalized token matching.
@@ -64,7 +64,7 @@ iree_mutable_string_view_t iree_tokenizer_piece_state_output(
 iree_host_size_t iree_tokenizer_piece_state_process(
     const iree_tokenizer_piece_normalizer_t* normalizer,
     iree_tokenizer_piece_state_t* state, iree_string_view_t input,
-    iree_mutable_string_view_t output, bool has_pending_text,
+    iree_mutable_string_view_t output, bool span_open,
     iree_host_size_t* out_written, bool* out_split);
 
 #endif  // IREE_TOKENIZER_PIECE_STATE_H_

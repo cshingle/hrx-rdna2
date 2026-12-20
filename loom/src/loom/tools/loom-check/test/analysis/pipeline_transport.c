@@ -180,7 +180,7 @@ static iree_status_t loom_check_test_pipeline_transport_print(
       transport->cohort_count ? "channel-copy"
       : transport->count      ? "borrowed-movement"
                               : "unproven",
-      worker->block_execution_counts ? "exact" : "unknown",
+      loom_pipeline_worker_exact_counts(worker) ? "exact" : "unknown",
       transport->batch_count, transport->stream_count));
   if (transport->batch_count > 1) {
     IREE_RETURN_IF_ERROR(iree_string_builder_append_format(
@@ -256,7 +256,7 @@ static iree_status_t loom_check_test_pipeline_transport_print(
     }
     const loom_value_fact_cfg_region_t* structure =
         loom_value_fact_table_lookup_cfg_region(
-            &worker->facts, loom_func_like_body(worker->function));
+            worker->facts, loom_func_like_body(worker->function));
     for (uint16_t i = 0; i < structure->loops.loop_count; ++i) {
       const uint16_t parent = structure->loops.loops[i].parent_loop_index;
       IREE_RETURN_IF_ERROR(iree_string_builder_append_format(
@@ -273,11 +273,17 @@ static iree_status_t loom_check_test_pipeline_transport_print(
     for (iree_host_size_t i = 0; i < transport->count; ++i) {
       const loom_pipeline_transport_step_t* step = &transport->steps[i];
       const iree_string_view_t name = loom_op_name(module, step->op);
-      const uint64_t executions =
-          worker->block_execution_counts[step->op->parent_block->region_index];
+      // A transport without channel actions has only straight-line steps.
+      const uint16_t block = step->op->parent_block->region_index;
+      const uint64_t executions = worker->block_execution_bounds
+                                      ? worker->block_execution_bounds[block]
+                                      : 1;
+      const bool exact =
+          !worker->block_execution_bounds ||
+          loom_cfg_execution_count_is_exact(&worker->execution_counts, block);
       IREE_RETURN_IF_ERROR(iree_string_builder_append_format(
-          output, "    %.*s: executions=%" PRIu64 " scope=", (int)name.size,
-          name.data, executions));
+          output, "    %.*s: %s=%" PRIu64 " scope=", (int)name.size, name.data,
+          exact ? "executions" : "max_executions", executions));
       if (step->scope == LOOM_CFG_LOOP_NEST_NONE) {
         IREE_RETURN_IF_ERROR(
             iree_string_builder_append_cstring(output, "none\n"));
@@ -444,7 +450,7 @@ static iree_status_t loom_check_test_pipeline_invocation_print(
           worker->transport.sources_stable ? "yes" : "no"));
     }
     for (const loom_kernel_async_stream_t* stream =
-             worker->asynchronous.streams;
+             worker->asynchronous->streams;
          stream; stream = stream->next) {
       for (iree_host_size_t g = 0; g < stream->group_count; ++g) {
         const loom_kernel_async_group_t* group = &stream->groups[g];
@@ -709,20 +715,18 @@ static iree_status_t loom_check_test_pipeline_transport_execute(
     return loom_check_test_pipeline_invocation_print(&state,
                                                      invocations.entries[0]);
   }
-  loom_storage_access_scope_t storage_access;
-  loom_storage_access_scope_initialize(module, arena, &storage_access);
-  loom_pipeline_worker_t* workers = NULL;
-  IREE_RETURN_IF_ERROR(iree_arena_allocate_array(
-      arena, resources.strand_count, sizeof(*workers), (void**)&workers));
+  loom_pipeline_worker_scope_t scope;
+  IREE_RETURN_IF_ERROR(loom_pipeline_worker_scope_initialize(
+      module, arena, resources.strand_count, NULL, &scope));
   IREE_RETURN_IF_ERROR(loom_pipeline_workers_build(
-      module, &resources, &facts, NULL, 0, NULL, NULL, &storage_access, emitter,
-      arena, workers, &valid));
+      &scope, 0, &resources, &facts, NULL, 0, NULL, emitter, &valid));
   if (!valid) {
     return iree_ok_status();
   }
+  loom_pipeline_worker_t* workers = scope.workers;
   if (!resources.schedule_count && !resources.composition_count) {
     IREE_RETURN_IF_ERROR(loom_pipeline_prove_transport_access(
-        &storage_access, NULL, workers, resources.strand_count));
+        &scope.storage_access, NULL, workers, resources.strand_count));
   }
   if (resources.schedule_count) {
     IREE_RETURN_IF_ERROR(iree_string_builder_append_format(
@@ -749,9 +753,17 @@ static iree_status_t loom_check_test_pipeline_transport_execute(
                 : iree_string_view_empty();
         IREE_RETURN_IF_ERROR(iree_string_builder_append_format(
             &request->result->actual_output,
-            "  %.*s %%%.*s: maximum_admissions=%u\n", (int)name.size, name.data,
-            (int)channel.size, channel.data,
-            workers[i].completion.actions[j].maximum_admissions));
+            "  %.*s %%%.*s: maximum_admissions=", (int)name.size, name.data,
+            (int)channel.size, channel.data));
+        const uint64_t bound =
+            workers[i].completion.actions[j].maximum_admissions;
+        if (bound == UINT64_MAX) {
+          IREE_RETURN_IF_ERROR(iree_string_builder_append_cstring(
+              &request->result->actual_output, "unknown\n"));
+        } else {
+          IREE_RETURN_IF_ERROR(iree_string_builder_append_format(
+              &request->result->actual_output, "%" PRIu64 "\n", bound));
+        }
       }
     }
   }

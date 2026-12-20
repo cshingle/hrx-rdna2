@@ -33,17 +33,20 @@ iree_string_view_t loom_aie4_attach_stream(loom_aie4_progress_t* cursor,
                                ? stream->link_records
                                : stream->phase->transfers;
   const bool counted = stream->index && stream->index->traversal->limit.width;
-  if (!counted &&
-      (!loom_cfg_execution_count_is_exact(
-           &worker->execution_counts, action->op->parent_block->region_index) ||
-       completion.maximum_admissions != records)) {
+  // Each admission still waits for a live FIFO credit. Match the stream
+  // length against the sum of all sites on a completed core invocation.
+  // Work between records can vary without changing that sum.
+  if (!counted && (loom_cfg_execution_count_on_return(
+                       &worker->execution_counts,
+                       action->op->parent_block->region_index) == UINT64_MAX ||
+                   completion.maximum_admissions != records)) {
     return IREE_SV("the same exact number of DMA records and core admissions");
   }
   // Runtime-sized segments keep their native FIFO credits. The core and
   // the transport must exchange matching records for the supplied lengths.
   // Alternative paths through the core can overestimate its admission bound.
   if (counted &&
-      (completion.maximum_admissions == UINT32_MAX ||
+      (completion.maximum_admissions == UINT64_MAX ||
        completion.maximum_admissions < stream->index->traversal->segments ||
        (worker->execution_counts.path == LOOM_CFG_EXECUTION_PATH_FIXED &&
         completion.maximum_admissions > records))) {
@@ -160,11 +163,12 @@ static uint32_t loom_aie4_place_inputs(loom_aie4_stream_t* streams,
     }
     stream->via_offset = UINT32_MAX;
     if (stream->binding_policy == LOOM_AIE4_STREAM_RETAIN_INPUT) {
-      const loom_pipeline_transport_phase_t* phase = stream->phase;
-      const uint64_t period = phase->byte_stride ? phase->period : 1u;
+      const loom_pipeline_transport_window_t* window =
+          loom_aie4_column_window(stream);
+      const uint64_t period = loom_aie4_stream_period(stream);
       const uint64_t bytes = period * stream->transfer.length;
-      const bool reused = phase->window ? phase->window->periods > 1
-                                        : phase->transfers > period;
+      const bool reused =
+          window ? window->periods > 1 : stream->phase->transfers > period;
       if (reused && bytes <= capacity - scratch->used) {
         loom_aie4_reserve_scratch(scratch, stream, (uint32_t)bytes);
       }
@@ -174,7 +178,8 @@ static uint32_t loom_aie4_place_inputs(loom_aie4_stream_t* streams,
          stream->binding_policy == LOOM_AIE4_STREAM_STABLE_INPUT)) {
       scratch->owners[scratch->count++] = stream;
     }
-    direct += stream->via_offset == UINT32_MAX || stream->phase->window;
+    direct +=
+        stream->via_offset == UINT32_MAX || loom_aie4_column_window(stream);
   }
   return direct;
 }
@@ -207,6 +212,44 @@ static bool loom_aie4_extend_multicast(const loom_xdna_array_family_t* family,
     row->senders[east][i] |= mask;
   }
   return true;
+}
+
+// A full receiver stalls its entire multicast. Paired workers return both
+// credits each round. Replicas of a fixed program can instead consume inputs
+// at different rates: every replica has returned the credits preceding the
+// least advanced core's next acquire. This requires corresponding inputs
+// (the same local lock) across every shared edge. Binding both endpoints
+// keeps a different program or a swapped input out of the connected group.
+static void loom_aie4_share_input(const loom_xdna_array_family_t* family,
+                                  loom_aie4_multicast_row_t* row,
+                                  loom_aie4_progress_t* leader,
+                                  const loom_aie4_stream_t* source,
+                                  uint8_t ordinal, loom_aie4_progress_t* worker,
+                                  loom_aie4_stream_t* input) {
+  uint8_t sharing = ordinal;
+  if (leader->input_order == LOOM_AIE4_INPUT_ORDER_FIXED &&
+      worker->input_order == LOOM_AIE4_INPUT_ORDER_FIXED &&
+      leader->program == worker->program &&
+      source->free_lock == input->free_lock &&
+      leader->multicast_source >= LOOM_AIE4_FIFO_LIMIT &&
+      worker->multicast_source >= LOOM_AIE4_FIFO_LIMIT) {
+    sharing = LOOM_AIE4_MULTICAST_REPLICAS;
+  } else if (worker->multicast_source != LOOM_AIE4_MULTICAST_ANY ||
+             (leader->multicast_source != LOOM_AIE4_MULTICAST_ANY &&
+              leader->multicast_source != ordinal)) {
+    return;
+  }
+  if (!loom_aie4_extend_multicast(family, row, source->transfer.tile.column,
+                                  input->transfer.tile.column, ordinal)) {
+    return;
+  }
+  input->peer = ordinal;
+  if (leader->input_order != LOOM_AIE4_INPUT_ORDER_PAIRED) {
+    leader->multicast_source = sharing;
+  }
+  if (worker->input_order != LOOM_AIE4_INPUT_ORDER_PAIRED) {
+    worker->multicast_source = sharing;
+  }
 }
 
 // Two independent writers can extend the same word walk, in either order,
@@ -291,22 +334,25 @@ static bool loom_aie4_pair_outputs(const loom_xdna_dma_facts_t* shim,
 
 // Each stable direct input or live relay can free one sender. Count only
 // additional SRAM so a relay receives credit for its first panel. Only a
-// group short of senders pays for this search.
+// group short of senders pays for this search. |reserve| is the space
+// required after staging. UINT64_MAX keeps all choices at minimum growth
+// when later placements or a paired output route still need a budget.
 static uint32_t loom_aie4_plan_preloads(
     const loom_xdna_tile_facts_t* memory,
     const loom_aie4_column_scratch_t* scratch, uint32_t shortage,
-    uint32_t* capacity, uint32_t* growth) {
+    uint64_t reserve, uint32_t* capacity, uint32_t* growth) {
   uint32_t candidates = 0;
+  uint32_t replay = 0;
   for (uint32_t i = 0; i < scratch->count; ++i) {
     const loom_aie4_stream_t* stream = scratch->owners[i];
-    const loom_pipeline_transport_window_t* window = stream->phase->window;
+    const loom_pipeline_transport_window_t* window =
+        loom_aie4_column_window(stream);
     const bool direct = stream->via_offset == UINT32_MAX;
     if (!direct &&
         (!window || stream->binding_policy != LOOM_AIE4_STREAM_RETAIN_INPUT)) {
       continue;
     }
-    const uint64_t period =
-        stream->phase->byte_stride ? stream->phase->period : 1u;
+    const uint64_t period = loom_aie4_stream_period(stream);
     const uint64_t bytes = period * stream->transfer.length;
     const uint64_t visits = window ? window->periods : 1u;
     const uint64_t panels = window ? window->count : 1u;
@@ -321,6 +367,10 @@ static uint32_t loom_aie4_plan_preloads(
     }
     growth[i] = (uint32_t)(bytes * additional);
     candidates |= 1u << i;
+    if (stream->binding_policy == LOOM_AIE4_STREAM_RETAIN_INPUT &&
+        executions > panels) {
+      replay |= 1u << i;
+    }
   }
   // One more core needs at most two senders.
   uint32_t selected = 0;
@@ -328,15 +378,31 @@ static uint32_t loom_aie4_plan_preloads(
     if (!candidates) {
       return 0;
     }
-    uint32_t best = iree_math_count_trailing_zeros_u32(candidates);
-    for (uint32_t mask = candidates & (candidates - 1); mask;
-         mask &= mask - 1) {
+    uint32_t choices = candidates;
+    // The last sender in a full column can use the space left after
+    // reserving the output drain. Prefer a source visited again after
+    // its entire window sequence, so staging also saves external reads.
+    const uint32_t remaining = *capacity - scratch->used;
+    if (n + 1 == shortage && reserve <= remaining) {
+      uint32_t fitting = 0;
+      for (uint32_t mask = candidates & replay; mask; mask &= mask - 1) {
+        const uint32_t i = iree_math_count_trailing_zeros_u32(mask);
+        if (growth[i] <= remaining - reserve) {
+          fitting |= 1u << i;
+        }
+      }
+      if (fitting) {
+        choices = fitting;
+      }
+    }
+    uint32_t best = iree_math_count_trailing_zeros_u32(choices);
+    for (uint32_t mask = choices & (choices - 1); mask; mask &= mask - 1) {
       const uint32_t i = iree_math_count_trailing_zeros_u32(mask);
       if (growth[i] < growth[best]) {
         best = i;
       }
     }
-    if (growth[best] > *capacity - scratch->used) {
+    if (growth[best] > remaining) {
       return 0;
     }
     *capacity -= growth[best];
@@ -363,6 +429,7 @@ static bool loom_aie4_join_stream_group(
            ->dma;
   uint32_t inputs = 0;
   uint32_t outputs = 0;
+  uint32_t column_workers = 0;
   uint32_t longest_input = 1;
   uint32_t second_input = 1;
   uint32_t longest_output = 1;
@@ -374,6 +441,7 @@ static bool loom_aie4_join_stream_group(
   uint8_t binding_count = 0;
   for (const loom_aie4_action_t* run = first; run <= last; ++run) {
     loom_aie4_progress_t* worker = &workers[run->ordinal];
+    column_workers += run->tile.column == column;
     for (loom_aie4_stream_t* stream = worker->streams; stream;
          stream = stream->next) {
       if (loom_aie4_core_link(stream)) {
@@ -383,7 +451,7 @@ static bool loom_aie4_join_stream_group(
       const bool leader = stream->peer == UINT8_MAX;
       if (leader && run->tile.column == column) {
         if (stream->index) {
-          const uint32_t slots = (uint32_t)stream->index->traversal->segments;
+          const uint32_t slots = stream->index->segments;
           if (loom_aie4_ingress(stream)) {
             second_input =
                 iree_max(second_input, iree_min(longest_input, slots));
@@ -397,7 +465,7 @@ static bool loom_aie4_join_stream_group(
           inputs +=
               worker != added &&
               (stream->via_offset == UINT32_MAX ||
-               (stream->phase->window &&
+               (loom_aie4_column_window(stream) &&
                 stream->binding_policy != LOOM_AIE4_STREAM_PRELOAD_INPUT));
         } else if (stream->partner) {
           ++outputs;
@@ -406,7 +474,8 @@ static bool loom_aie4_join_stream_group(
           // The same closed program publishes after the same input rounds.
           // With one input or paired inputs, a faster producer can only
           // wait for a round whose input credits it has already returned.
-          if (worker->paired_inputs || stream->owner->binding_count <= 2) {
+          if (worker->input_order == LOOM_AIE4_INPUT_ORDER_PAIRED ||
+              stream->owner->binding_count <= 2) {
             candidates[candidate_count++] =
                 (loom_aie4_output_t){.stream = stream,
                                      .program = worker->program,
@@ -434,31 +503,19 @@ static bool loom_aie4_join_stream_group(
         if (!loom_aie4_streams_independent(stream, other)) {
           return false;
         }
-        // Only explicit fanout shares a phase. A full ring can stall all
-        // siblings. A worker that can run ahead on one input may share only
-        // one sender. Paired workers cannot form a cycle: all have returned
-        // the credits preceding the least advanced worker's next pair.
+        // Only explicit input fanout shares a phase.
         if (leader && stream->phase == other->phase &&
-            other->peer == UINT8_MAX && added->multicast_source == UINT8_MAX &&
-            (worker->multicast_source == UINT8_MAX ||
-             worker->multicast_source == ordinal) &&
-            loom_aie4_extend_multicast(family, row, run->tile.column, column,
-                                       ordinal)) {
-          other->peer = ordinal;
-          if (!worker->paired_inputs) {
-            worker->multicast_source = ordinal;
-          }
-          if (!added->paired_inputs) {
-            added->multicast_source = ordinal;
-          }
+            other->peer == UINT8_MAX) {
+          loom_aie4_share_input(family, row, worker, stream, ordinal, added,
+                                other);
         }
       }
     }
   }
   inputs += loom_aie4_place_inputs(added->streams, false, capacity, scratch);
   // Freeing senders by preloading leaves all four shim senders live. Each
-  // pair shares a descriptor pool with one receiver. Indexed chains can't
-  // be packed or relayed. Only enlarge the group if its chains fit for
+  // pair shares a descriptor pool with one receiver. Distinct indexed
+  // segments need a live chain. Enlarge the group only if they fit for
   // any assignment of the physical engines by the circuit router.
   if ((preloaded || inputs > shim->channel_counts[0]) &&
       longest_input + second_input + (outputs ? longest_output : 0) >
@@ -469,9 +526,13 @@ static bool loom_aie4_join_stream_group(
   uint32_t preloads = 0;
   const uint32_t initial_capacity = capacity;
   if (inputs > shim->channel_counts[0]) {
+    const uint64_t reserve =
+        outputs > shim->channel_counts[1] ? drain_bytes : 0;
     preloads = loom_aie4_plan_preloads(
         loom_xdna_array_tile_kind_facts(family, LOOM_XDNA_TILE_KIND_MEMORY),
-        scratch, inputs - shim->channel_counts[0], &capacity, growth);
+        scratch, inputs - shim->channel_counts[0],
+        column_workers == LOOM_AIE4_COMPUTE_ROWS ? reserve : UINT64_MAX,
+        &capacity, growth);
     if (!preloads) {
       return false;
     }
@@ -531,7 +592,7 @@ void loom_aie4_stream_group_append(loom_aie4_stream_group_t* group,
       group->scratch[i].count = 0;
     }
     memset(group->rows, 0, sizeof(group->rows));
-    worker->multicast_source = UINT8_MAX;
+    worker->multicast_source = LOOM_AIE4_MULTICAST_ANY;
     loom_aie4_place_inputs(worker->streams, true, column_capacity, column);
   }
   group->occupied |= bit;

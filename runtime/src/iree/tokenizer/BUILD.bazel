@@ -16,8 +16,8 @@ package(
 )
 
 iree_runtime_cc_library(
-    name = "byte_level_tables",
-    hdrs = ["byte_level_tables.h"],
+    name = "byte_level_alphabet",
+    hdrs = ["byte_level_alphabet.h"],
 )
 
 iree_runtime_cc_library(
@@ -192,14 +192,13 @@ iree_runtime_cc_test(
         "//runtime/src/iree/tokenizer/model:wordpiece",
         "//runtime/src/iree/tokenizer/normalizer:bert",
         "//runtime/src/iree/tokenizer/normalizer:lowercase",
-        "//runtime/src/iree/tokenizer/normalizer:nfc",
-        "//runtime/src/iree/tokenizer/normalizer:nfd",
         "//runtime/src/iree/tokenizer/normalizer:prepend",
         "//runtime/src/iree/tokenizer/normalizer:regex_replace",
         "//runtime/src/iree/tokenizer/normalizer:replace",
         "//runtime/src/iree/tokenizer/normalizer:sequence",
         "//runtime/src/iree/tokenizer/normalizer:strip",
         "//runtime/src/iree/tokenizer/normalizer:strip_accents",
+        "//runtime/src/iree/tokenizer/normalizer:unicode",
         "//runtime/src/iree/tokenizer/regex:compile",
         "//runtime/src/iree/tokenizer/segmenter:metaspace",
         "//runtime/src/iree/tokenizer/segmenter:sequence",
@@ -215,6 +214,7 @@ iree_runtime_cc_test(
         ":tokenizer",
         ":tokenizer_test_util",
         "//runtime/src/iree/base",
+        "//runtime/src/iree/base/internal",
         "//runtime/src/iree/testing:gtest",
         "//runtime/src/iree/testing:gtest_main",
         "//runtime/src/iree/tokenizer/model:bpe",

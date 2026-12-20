@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "loom/analysis/contract.h"
+#include "loom/analysis/kernel_synchronization_legality.h"
 #include "loom/codegen/low/lower/report.h"
 #include "loom/codegen/low/lower/source_query.h"
 #include "loom/codegen/low/lower/source_selection.h"
@@ -24,6 +25,7 @@
 #include "loom/ops/low/ops.h"
 #include "loom/ops/op_defs.h"
 #include "loom/ops/scalar/ops.h"
+#include "loom/ops/scf/ops.h"
 #include "loom/pass/pipeline.h"
 #include "loom/pass/registry.h"
 #include "loom/pass/value_facts.h"
@@ -125,6 +127,8 @@ typedef struct loom_low_target_legalize_function_state_t {
   loom_target_low_legality_provider_list_t legality_provider_list;
   // Current legalization context passed to legalizer callbacks.
   loom_target_legalization_context_t legalization_context;
+  // Control sites shared by all arithmetic rewrites in a worklist.
+  loom_control_participation_t subgroup_participation;
   // Authored contract results retained by the current component packet plan.
   loom_vector_component_packet_query_cache_t packet_query_cache;
   // Packet-materialized value ranges awaiting the next component plan.
@@ -136,8 +140,8 @@ typedef struct loom_low_target_legalize_function_state_t {
     // Allocated entry capacity.
     iree_host_size_t capacity;
   } pending_packet_plan_values;
-  // Component results retained across eager legalization, by stable SSA ID.
-  loom_target_deferred_values_t* deferred_component_ops;
+  // Producers and transfers retained across eager worklists.
+  loom_vector_component_deferrals_t component_deferrals;
   // Optional compile report receiving cold legalization decision rows.
   loom_target_compile_report_t* compile_report;
   // Original source decisions, indexed once before the function is mutated.
@@ -378,12 +382,27 @@ static uint32_t loom_low_target_legalize_report_lineage_hash(
 static bool loom_low_target_legalize_is_deferred_component_op(
     const loom_low_target_legalize_function_state_t* state,
     const loom_op_t* op) {
-  return state->deferred_component_ops && op->result_count == 1 &&
-         loom_target_deferred_values_contains(state->deferred_component_ops,
-                                              loom_op_const_results(op)[0]);
+  const loom_vector_component_deferrals_t* deferrals =
+      &state->component_deferrals;
+  if (!deferrals->producers && !deferrals->transfers) {
+    return false;
+  }
+  if (op->result_count == 1) {
+    const loom_value_id_t result = loom_op_const_results(op)[0];
+    return (deferrals->producers && loom_target_deferred_values_contains(
+                                        deferrals->producers, result)) ||
+           (deferrals->transfers &&
+            loom_target_deferred_values_contains(deferrals->transfers, result));
+  }
+  return deferrals->transfers && loom_vector_store_isa(op) &&
+         loom_target_deferred_values_contains(deferrals->transfers,
+                                              loom_vector_store_value(op));
 }
 
-static bool loom_low_target_legalize_op_has_shaped_vector_access(
+// Preserve shaped banks for boundary projection and loop-carried slots for
+// unrolling. Splitting a carried vector early turns its slot into a runtime
+// mask even when each expanded iteration will address a constant lane.
+static bool loom_low_target_legalize_should_defer_vector_access(
     const loom_module_t* module, const loom_op_t* op) {
   loom_value_id_t bank = LOOM_VALUE_ID_INVALID;
   if (loom_vector_extract_isa(op)) {
@@ -393,15 +412,19 @@ static bool loom_low_target_legalize_op_has_shaped_vector_access(
   } else {
     return false;
   }
-  return loom_type_rank(loom_module_value_type(module, bank)) > 1;
-}
-
-static iree_status_t loom_low_target_legalize_defer_component_op(
-    void* user_data, const loom_op_t* op) {
-  loom_low_target_legalize_function_state_t* state = user_data;
-  return loom_target_defer_value(state->query_scope_arena,
-                                 loom_op_const_results(op)[0],
-                                 &state->deferred_component_ops);
+  const loom_value_t* value = loom_module_value(module, bank);
+  if (loom_type_rank(value->type) > 1) {
+    return true;
+  }
+  // Check the bank's definition. A fresh load inside the loop can still
+  // require eager packetization to keep its snapshot in native registers.
+  const loom_op_t* owner =
+      loom_value_is_block_arg(value)
+          ? loom_value_def_block(value)->parent_region->parent_op
+          : loom_value_def_op(value);
+  return owner && loom_scf_for_isa(owner) &&
+         (loom_scf_for_has_unroll_policy(owner) ||
+          loom_scf_for_unroll_factor_is_present(owner));
 }
 
 static bool loom_low_target_legalize_report_lineage_equal(const void* context,
@@ -1335,7 +1358,7 @@ static iree_status_t loom_low_target_legalize_rewrite_op(
   const iree_string_view_t source_op_name =
       report_wants_rows ? loom_op_name(state->module, op)
                         : iree_string_view_empty();
-  const uint32_t source_op_kind = op->kind;
+  const loom_op_kind_t source_op_kind = op->kind;
 
   state->legalization_context.rewriter = &driver->rewriter;
   state->legalization_context.arena = driver->scratch_arena;
@@ -1345,9 +1368,9 @@ static iree_status_t loom_low_target_legalize_rewrite_op(
       &state->legalization_context, op, &query_result_storage));
   const loom_target_contract_query_result_t* query_result =
       &query_result_storage;
+  const bool final =
+      state->legalization_context.mode == LOOM_TARGET_LEGALIZATION_MODE_FINAL;
   if (loom_target_contract_query_result_is_terminal_rejection(query_result)) {
-    const bool final =
-        state->legalization_context.mode == LOOM_TARGET_LEGALIZATION_MODE_FINAL;
     if (is_report_source) {
       const loom_target_compile_report_legalization_action_t report_action =
           final
@@ -1378,13 +1401,10 @@ static iree_status_t loom_low_target_legalize_rewrite_op(
   if (!has_legalizer) {
     return iree_ok_status();
   }
-  // Unrolling exposes static bank slots before boundary projection. Preserve
-  // multidimensional access structure until complete legalization; flattening
-  // it here hides independent recurrence values. Also retain consumers the
-  // packet planner deferred until their input representation is available.
+  // Keep logical slots and consumers of deferred packets until their input
+  // representation is available.
   if (state->legalization_context.mode == LOOM_TARGET_LEGALIZATION_MODE_EAGER &&
-      (loom_low_target_legalize_op_has_shaped_vector_access(state->module,
-                                                            op) ||
+      (loom_low_target_legalize_should_defer_vector_access(state->module, op) ||
        loom_low_target_legalize_is_deferred_component_op(state, op))) {
     if (is_report_source) {
       IREE_RETURN_IF_ERROR(loom_low_target_legalize_retain_report_decision(
@@ -1439,6 +1459,19 @@ static iree_status_t loom_low_target_legalize_rewrite_op(
     return iree_ok_status();
   }
 
+  // A structural vector rewrite can materialize several lanes. Keep the
+  // arithmetic it creates compact until lane and storage edits settle.
+  // Extraction resolves a single value and needs its new definitions eagerly.
+  const uint8_t dialect = loom_op_dialect_id(source_op_kind);
+  const bool pointwise = dialect == LOOM_DIALECT_SCALAR ||
+                         iree_any_bit_set(op->traits, LOOM_TRAIT_ELEMENTWISE);
+  loom_type_kind_t structural_result_kind = LOOM_TYPE_NONE;
+  if (final && dialect == LOOM_DIALECT_VECTOR && !pointwise &&
+      !op->region_count && op->result_count == 1 &&
+      iree_any_bit_set(op->traits, LOOM_TRAIT_PURE)) {
+    structural_result_kind =
+        loom_type_kind(loom_op_result_value(state->module, op, 0)->type);
+  }
   for (uint16_t i = 0; i < op_entry.entry_count; ++i) {
     const loom_target_legalizer_entry_t* entry =
         &state->legalizer_registry->entries[op_entry.entry_start + i];
@@ -1474,8 +1507,12 @@ static iree_status_t loom_low_target_legalize_rewrite_op(
       if (observe_operation_creation) {
         loom_rewriter_set_operation_creation_source(&driver->rewriter, op);
       }
+      driver->rewriter.batched_creation_dialect =
+          structural_result_kind == LOOM_TYPE_VECTOR ? LOOM_DIALECT_SCALAR
+                                                     : LOOM_DIALECT_UNKNOWN;
       iree_status_t legalizer_status = entry->legalize(
           entry, &state->legalization_context, op, &legalizer_result);
+      driver->rewriter.batched_creation_dialect = LOOM_DIALECT_UNKNOWN;
       if (observe_operation_creation) {
         loom_rewriter_set_operation_creation_source(&driver->rewriter, NULL);
       }
@@ -1500,6 +1537,8 @@ static iree_status_t loom_low_target_legalize_rewrite_op(
       case LOOM_TARGET_LEGALIZER_ACTION_NO_COMMENT:
         continue;
       case LOOM_TARGET_LEGALIZER_ACTION_REWRITTEN: {
+        // A packet handoff keeps its users eager so newly exposed lane
+        // partitions can guide the remaining rewrites.
         if (state->legalization_context.component_packet_materialization
                 .recorded) {
           IREE_RETURN_IF_ERROR(
@@ -1508,6 +1547,11 @@ static iree_status_t loom_low_target_legalize_rewrite_op(
                   state->legalization_context.component_packet_materialization
                       .value_checkpoint,
                   loom_rewriter_value_checkpoint(&driver->rewriter)));
+        } else if (final &&
+                   (pointwise || structural_result_kind == LOOM_TYPE_SCALAR)) {
+          // Each edit invalidates the target query scope. Let arithmetic and
+          // lane extractions settle before retrying downstream contracts.
+          driver->rewriter.flags |= LOOM_REWRITER_FLAG_BATCH_TRANSITIVE_USERS;
         }
         loom_greedy_rewrite_result_record_change(
             result, &driver->rewriter,
@@ -1652,6 +1696,7 @@ static iree_status_t loom_low_target_legalize_begin_iteration(
   *out_changed = false;
   loom_low_target_legalize_function_state_t* state =
       (loom_low_target_legalize_function_state_t*)user_data;
+  driver->rewriter.flags = 0;
   // Invocation summaries can prove a branch unreachable after ordinary source
   // cleanup. Fold exact decisions before checking their contents, using the
   // existing facts and dialect rewrite instead of another canonicalizer run.
@@ -1678,6 +1723,17 @@ static iree_status_t loom_low_target_legalize_begin_iteration(
     }
   }
   state->pending_packet_plan_values.count = 0;
+  // Branch folding can move exits. Local expansions in the worklist preserve
+  // those control sites even when they invalidate view and operand facts.
+  state->legalization_context.subgroup_participation = NULL;
+  if (loom_region_has_convergent_effects(region)) {
+    IREE_RETURN_IF_ERROR(loom_kernel_analyze_participation(
+        driver->module, state->selection->func, driver->fact_table,
+        LOOM_VALUE_FACT_UNIFORM_SCOPE_SUBGROUP, state->query_scope_arena,
+        &state->subgroup_participation));
+    state->legalization_context.subgroup_participation =
+        &state->subgroup_participation;
+  }
   if (state->preflight.error_count != 0 ||
       state->legalization_context.vector_packet_policy == NULL ||
       state->legalization_context.policy ==
@@ -1700,7 +1756,10 @@ static iree_status_t loom_low_target_legalize_begin_iteration(
           .rewritten_fn = state->compile_report != NULL
                               ? loom_low_target_legalize_report_packet_rewrite
                               : NULL,
-          .deferred_fn = loom_low_target_legalize_defer_component_op,
+          .deferrals = state->legalization_context.mode ==
+                               LOOM_TARGET_LEGALIZATION_MODE_EAGER
+                           ? &state->component_deferrals
+                           : NULL,
       },
       &state->packet_query_cache, &rewritten_op_count);
   if (state->report_lineage.initialized) {
@@ -1739,6 +1798,12 @@ static iree_status_t loom_low_target_legalize_verify_final(
   loom_target_contract_query_environment_t environment = {0};
   IREE_RETURN_IF_ERROR(loom_low_lower_source_query_scope_environment_initialize(
       state->query_scope, &environment));
+  // Final verification may borrow freshly acquired facts. The last worklist
+  // preserved the control sites retained after branch folding.
+  if (state->legalization_context.subgroup_participation) {
+    state->subgroup_participation.enclosing.fact_table = fact_table;
+    environment.subgroup_participation = &state->subgroup_participation;
+  }
   loom_target_low_legality_result_t result = {0};
   const loom_target_low_legality_options_t legality_options = {
       .environment = &environment,
@@ -1824,6 +1889,7 @@ IREE_ATTRIBUTE_NOINLINE static iree_status_t loom_low_target_legalize_function(
       .module = module,
       .selection = selection,
       .query_scope_arena = arena,
+      .component_deferrals = {.arena = arena},
       .legalizer_registry = legalizer_registry,
       .legality_provider_list = legality_provider_list,
       .compile_report = loom_low_pass_capability_compile_report(low_capability),

@@ -45,7 +45,6 @@ iree_runtime_cc_library(
     srcs = [
         "bpe.c",
         "bpe_backtrack.c",
-        "bpe_cache.c",
         "bpe_encode.c",
         "bpe_symbols.c",
         "bpe_tables.c",
@@ -59,7 +58,7 @@ iree_runtime_cc_library(
         "//runtime/src/iree/base",
         "//runtime/src/iree/base/internal",
         "//runtime/src/iree/base/internal:unicode",
-        "//runtime/src/iree/tokenizer:byte_level_tables",
+        "//runtime/src/iree/tokenizer:byte_level_alphabet",
         "//runtime/src/iree/tokenizer:model",
         "//runtime/src/iree/tokenizer:types",
         "//runtime/src/iree/tokenizer/vocab",
@@ -167,7 +166,7 @@ iree_runtime_cc_library(
     hdrs = ["word_level.h"],
     deps = [
         "//runtime/src/iree/base",
-        "//runtime/src/iree/tokenizer:byte_level_tables",
+        "//runtime/src/iree/tokenizer:byte_level_alphabet",
         "//runtime/src/iree/tokenizer:model",
         "//runtime/src/iree/tokenizer/vocab",
     ],

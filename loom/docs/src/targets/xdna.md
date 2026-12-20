@@ -426,6 +426,31 @@ view offset. It adds no alignment requirement to the external binding.
 The [conversion example](https://github.com/ROCm/hrx-system/blob/main/loom/target/amd/xdna/test/native/floating_conversion.loom)
 compares the result bit for bit with a backwards scalar loop.
 
+## Widening integer products on AIE2P
+
+Extend each `i16` operand to `i32` **before** multiplying to keep all
+32 product bits. Choose `extsi` or `extui` independently for each
+operand. Multiplying in `i16` first discards the high half of the product.
+
+For example, scale 32 signed values by one unsigned halfword.
+
+```loom
+%signed = vector.extsi %values : vector<32xi16> to vector<32xi32>
+%unsigned = scalar.extui %factor : i16 to i32
+%scale = vector.splat %unsigned : vector<32xi32>
+%result = vector.muli %signed, %scale : vector<32xi32>
+```
+
+The core multiplies the original halfwords in one instruction and
+copies out 16 words at a time with saturation disabled. For two
+unsigned operands, `65535 × 65535` yields the word `0xFFFE0001`.
+The same instruction handles two extended vectors. A constant or a
+broadcast on either side can supply one factor if Loom can prove it
+fits a signed or unsigned halfword. An unrestricted `i32` factor
+uses full word arithmetic. The
+[integer arithmetic example](https://github.com/ROCm/hrx-system/blob/main/loom/src/loom/test/corpus/numeric/integer/arithmetic.loom)
+checks both signs on each input, shared operands, and partial packets.
+
 ## F32 products on AIE2P
 
 AIE2P can multiply two BF16 vectors into F32 or add their product to
@@ -448,12 +473,18 @@ widening like the one above or a constant such as `1.5` supplies that
 proof. The F32 constant `0.123` would lose precision in BF16. The
 flags alone never authorize that rounding.
 
-Strict multiplication and FMA can require long sequences of integer
-instructions. For a strict calculation or an ordered reduction, a
-scalar loop without unrolling reuses one copy of the sequence for all
-iterations.
+For strict elementwise multiplication, write `vector.mulf` at the
+logical width. Both AIE generations can evaluate 16 exact F32 products
+at a time using widening integer multiplication. The same program handles
+FMA with a known signed zero addend. A general strict FMA also needs to
+align the addend and account for cancellation. Loom keeps the full
+calculation packed where possible and handles the final partial packet.
 
-Each tile has 16 KiB of program memory. After native selection, Loom
+An ordered product reduction depends on the preceding result at every step.
+A scalar loop without unrolling lets all iterations reuse one copy of
+the instruction sequence.
+
+Each AIE2P tile has 16 KiB of program memory. After native selection, Loom
 estimates the total size of the scalar software products in each function.
 Above 4 KiB, optional operand-form diagnostics include the `XDNA/068`
 remark. At 14 KiB or more, compilation stops with `XDNA/067` at the
@@ -461,6 +492,42 @@ expression that crossed the limit. The complete linked worker must
 also fit in 16 KiB.
 [Compile report suggestions](../workflows/compile-reports.md#spot-expensive-math-and-scalar-fallback)
 identify expensive software products in successfully compiled workers.
+
+## Activation functions
+
+Both AIE generations support sigmoid (`logisticf`), SiLU, softplus,
+and all three GELU formulas (`erf`, `tanh`, and `logistic`). Use
+scalars or vectors of FP8 (E4M3 or E5M2), F16, BF16, or F32. Write
+the actual lane count, even when it is odd.
+
+```loom
+%weighted = vector.siluf %x : vector<65xf32>
+```
+
+On AIE2P, the native tanh estimate can accelerate sigmoid, SiLU, tanh
+GELU, scaled logistic GELU, and standalone F32 tanh. When the inputs and
+results are finite, the sign of zero is immaterial, and the approximation
+is acceptable, give the operation these four permissions.
+
+```loom
+%weighted = vector.siluf<nnan|ninf|nsz|afn> %x : vector<65xf32>
+```
+
+`<fast>` includes all four and grants additional permissions. With
+`<afn>` alone these operations retain signed zeros and nonfinite limits.
+Gaussian GELU keeps the `erf` formula even with `<fast>`. AIE4
+uses F32 arithmetic for these formulas under either spelling.
+
+The native estimate can round a small negative tail to zero and differs
+from rounding a high-precision result to BF16. For example, at 2 the
+native F32 SiLU gives 1.78125, while the ordinary result is about
+1.76159. Compare both paths on the input range that matters to the
+workload.
+
+A check can use an F64 reference on the host even though neither
+generation implements F64 arithmetic on the device. The
+[weighted activation examples](https://github.com/ROCm/hrx-system/blob/main/loom/src/loom/test/corpus/numeric/float/weighted_activations.loom)
+compare both scalar and vector results this way.
 
 ## Floating-point dot products
 
@@ -841,7 +908,14 @@ requires no cache hint.
 
 When a group needs more senders, Loom chooses the inputs that cost
 the least additional SRAM, counting any first window already reserved
-for replay. Each preloaded input can contain up to 256 windows, with
+for replay. A full column can use the spare SRAM after budgeting for
+its output drain. For the last required preload it prefers a stable
+`high_temporal` input whose entire window sequence repeats. For
+example, three output groups can read the same 32 activation windows
+from column SRAM while their distinct weights stream in. If all
+32 windows would displace the drain, the smaller preload wins.
+
+Each preloaded input can contain up to 256 windows, with
 all visits to one window representable in one memory DMA descriptor
 execution. Two shim senders and one receiver share 16 descriptors.
 When preloading to fit another worker, Loom budgets for the two
@@ -882,6 +956,13 @@ Returning a FIFO slot allows the producer to reuse SRAM. The external
 write finishes before the enclosing child joins. A later child in a
 `pipeline.serial` scope can read the result and reuse the same binding
 for scratch.
+
+The [one-tile lookup example](https://github.com/ROCm/hrx-system/blob/main/loom/target/amd/xdna/test/native/immutable_lookup.loom)
+expands signed bytes from `global.rodata.def` while DMA drains a two-slot
+FIFO. Only the output needs `buffer.assume.noalias`. A read from immutable
+program data cannot observe a write to the result. A caller-supplied
+table that the worker only reads can still overlap the output. Give
+those bindings distinct alias scopes if the caller guarantees separation.
 
 When an AIE4 column needs a third or fourth writer, Loom chooses the
 smallest exclusive output still using a direct route. If its payload

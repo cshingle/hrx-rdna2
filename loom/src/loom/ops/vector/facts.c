@@ -1229,6 +1229,44 @@ iree_status_t loom_vector_decode_facts(loom_fact_context_t* context,
                                                &summary)) {
     return loom_vector_make_unknown_facts(result_facts);
   }
+  // Storage facts describe the payload. A scale can introduce NaNs, overflow
+  // and gradual underflow. Only a unit scale preserves the payload facts.
+  if (loom_vector_decode_auxiliary(op).count != 0) {
+    const loom_value_fact_encoded_operand_schema_t* schema =
+        &summary.storage_schema.encoded_operand;
+    if (op->operand_count != 3 || schema->scale_operand_count != 1 ||
+        schema->affine_policy != LOOM_VALUE_FACT_AFFINE_POLICY_SCALE_ONLY ||
+        schema->secondary_scale_format != LOOM_VALUE_FACT_NUMERIC_FORMAT_NONE ||
+        schema->codebook_policy != LOOM_VALUE_FACT_CODEBOOK_POLICY_NONE) {
+      return loom_vector_make_unknown_facts(result_facts);
+    }
+    // E2M1 times E4M3FN needs at most six significant bits. Its nonzero
+    // finite magnitudes range from 2^-10 through 2688. The scale can be
+    // NaN. The same numeric envelope describes every lane.
+    const loom_scalar_type_set_t exact_types =
+        LOOM_SCALAR_TYPE_SET_16BIT_FLOAT | LOOM_SCALAR_TYPE_SET_F32 |
+        LOOM_SCALAR_TYPE_SET_F64;
+    if (schema->element_format == LOOM_VALUE_FACT_NUMERIC_FORMAT_F4_E2M1 &&
+        schema->scale_format == LOOM_VALUE_FACT_NUMERIC_FORMAT_F8_E4M3FN &&
+        loom_scalar_type_set_contains(
+            exact_types, loom_vector_result_element_type(module, op))) {
+      result_facts[0] = loom_value_facts_unknown();
+      result_facts[0].flags = LOOM_VALUE_FACT_FLOAT | LOOM_VALUE_FACT_NOT_INF |
+                              LOOM_VALUE_FACT_NOT_SUBNORMAL;
+      loom_value_facts_set_exact_float_types(&result_facts[0], exact_types);
+      return iree_ok_status();
+    }
+    loom_value_facts_t factor;
+    double value;
+    if (schema->scale_format != LOOM_VALUE_FACT_NUMERIC_FORMAT_F32 ||
+        !loom_vector_facts_query_uniform_element(context, operand_facts[2],
+                                                 &factor) ||
+        !loom_vector_facts_query_exact_float(LOOM_SCALAR_TYPE_F32, factor,
+                                             &value) ||
+        value != 1.0) {
+      return loom_vector_make_unknown_facts(result_facts);
+    }
+  }
   const loom_type_t result_type =
       loom_module_value_type(module, loom_vector_decode_result(op));
   loom_value_facts_t element_facts = {0};
@@ -2027,6 +2065,40 @@ iree_status_t loom_vector_splat_facts(loom_fact_context_t* context,
                                                &result_facts[0]);
 }
 
+// Reordering or joining packets preserves a repeated scalar only if all
+// source packets name that same SSA value. Equal ranges alone do not prove
+// uniformity. Forward both the materialized scalar and its exact origin.
+static iree_status_t loom_vector_forward_uniform_origin(
+    loom_fact_context_t* context, const loom_module_t* module,
+    const loom_op_t* op, uint16_t source_count) {
+  const loom_value_id_t* sources = loom_op_const_operands(op);
+  loom_value_id_t scalar;
+  if (!context->publication ||
+      !loom_value_fact_table_query_uniform_element_origin(
+          context->table, module, sources[0], &scalar)) {
+    return iree_ok_status();
+  }
+  bool common = true;
+  for (uint16_t i = 1; common && i < source_count; ++i) {
+    loom_value_id_t other;
+    common = sources[i] == sources[0] ||
+             (loom_value_fact_table_query_uniform_element_origin(
+                  context->table, module, sources[i], &other) &&
+              scalar == other);
+  }
+  loom_value_id_t exact;
+  if (!common || !loom_value_fact_table_query_exact_uniform_element_origin(
+                     context->table, module, sources[0], &exact)) {
+    return iree_ok_status();
+  }
+  iree_status_t status = iree_ok_status();
+  for (uint16_t i = 0; i < op->result_count && iree_status_is_ok(status); ++i) {
+    status = loom_value_fact_table_define_uniform_element_origin(
+        context->table, loom_op_const_results(op)[i], scalar, exact);
+  }
+  return status;
+}
+
 iree_status_t loom_vector_broadcast_facts(
     loom_fact_context_t* context, const loom_module_t* module,
     const loom_op_t* op, const loom_value_facts_t* operand_facts,
@@ -2035,6 +2107,8 @@ iree_status_t loom_vector_broadcast_facts(
       loom_module_value_type(module, loom_vector_broadcast_source(op));
   loom_type_t result_type =
       loom_module_value_type(module, loom_vector_broadcast_result(op));
+  IREE_RETURN_IF_ERROR(
+      loom_vector_forward_uniform_origin(context, module, op, 1));
   loom_value_facts_t uniform_element = {0};
   if (loom_vector_facts_query_uniform_element(context, operand_facts[0],
                                               &uniform_element)) {
@@ -2500,6 +2574,8 @@ iree_status_t loom_vector_shuffle_facts(loom_fact_context_t* context,
                                         const loom_op_t* op,
                                         const loom_value_facts_t* operand_facts,
                                         loom_value_facts_t* result_facts) {
+  IREE_RETURN_IF_ERROR(
+      loom_vector_forward_uniform_origin(context, module, op, 1));
   loom_value_facts_t uniform = {0};
   if (loom_vector_facts_query_uniform_element(context, operand_facts[0],
                                               &uniform)) {
@@ -2550,18 +2626,8 @@ iree_status_t loom_vector_slice_facts(loom_fact_context_t* context,
   }
   const loom_value_id_t source = loom_vector_slice_source(op);
   const loom_value_id_t result = loom_vector_slice_result(op);
-  // Every valid slice of a repeated scalar has the same scalar origin,
-  // independently of the slice rank, shape, and runtime-selected offsets.
-  loom_value_id_t scalar_origin = LOOM_VALUE_ID_INVALID;
-  loom_value_id_t exact_scalar_origin = LOOM_VALUE_ID_INVALID;
-  if (context->publication &&
-      loom_value_fact_table_query_uniform_element_origin(
-          context->table, module, source, &scalar_origin) &&
-      loom_value_fact_table_query_exact_uniform_element_origin(
-          context->table, module, source, &exact_scalar_origin)) {
-    IREE_RETURN_IF_ERROR(loom_value_fact_table_define_uniform_element_origin(
-        context->table, result, scalar_origin, exact_scalar_origin));
-  }
+  IREE_RETURN_IF_ERROR(
+      loom_vector_forward_uniform_origin(context, module, op, 1));
   loom_value_facts_t uniform_element = {0};
   const bool is_uniform = loom_vector_facts_query_uniform_element(
       context, operand_facts[0], &uniform_element);
@@ -2959,6 +3025,8 @@ iree_status_t loom_vector_concat_facts(loom_fact_context_t* context,
                                        loom_value_facts_t* result_facts) {
   IREE_RETURN_IF_ERROR(
       loom_vector_concat_define_partition_fact(context, module, op));
+  IREE_RETURN_IF_ERROR(loom_vector_forward_uniform_origin(context, module, op,
+                                                          op->operand_count));
   loom_type_t result_type =
       loom_module_value_type(module, loom_vector_concat_result(op));
   int64_t axis = loom_vector_concat_axis(op);
@@ -3037,6 +3105,8 @@ iree_status_t loom_vector_transpose_facts(
     loom_fact_context_t* context, const loom_module_t* module,
     const loom_op_t* op, const loom_value_facts_t* operand_facts,
     loom_value_facts_t* result_facts) {
+  IREE_RETURN_IF_ERROR(
+      loom_vector_forward_uniform_origin(context, module, op, 1));
   loom_value_facts_t uniform_element = {0};
   if (loom_vector_facts_query_uniform_element(context, operand_facts[0],
                                               &uniform_element)) {
@@ -3087,6 +3157,8 @@ iree_status_t loom_vector_interleave_facts(
     loom_fact_context_t* context, const loom_module_t* module,
     const loom_op_t* op, const loom_value_facts_t* operand_facts,
     loom_value_facts_t* result_facts) {
+  IREE_RETURN_IF_ERROR(
+      loom_vector_forward_uniform_origin(context, module, op, 2));
   loom_type_t even_type =
       loom_module_value_type(module, loom_vector_interleave_even(op));
   loom_type_t result_type =
@@ -3124,6 +3196,8 @@ iree_status_t loom_vector_deinterleave_facts(
     loom_fact_context_t* context, const loom_module_t* module,
     const loom_op_t* op, const loom_value_facts_t* operand_facts,
     loom_value_facts_t* result_facts) {
+  IREE_RETURN_IF_ERROR(
+      loom_vector_forward_uniform_origin(context, module, op, 1));
   const loom_value_id_t source = loom_vector_deinterleave_source(op);
   const loom_value_id_t results[] = {
       loom_vector_deinterleave_even(op),
@@ -4937,6 +5011,8 @@ iree_status_t loom_vector_bitcast_facts(loom_fact_context_t* context,
   loom_scalar_type_t result_element_type = loom_type_element_type(result_type);
   if (source_element_type == result_element_type) {
     if (context != NULL && context->publication != NULL) {
+      IREE_RETURN_IF_ERROR(
+          loom_vector_forward_uniform_origin(context, module, op, 1));
       IREE_RETURN_IF_ERROR(loom_value_fact_table_forward_vector_partition(
           context->table, loom_vector_bitcast_input(op),
           loom_vector_bitcast_result(op), context->publication->changed));

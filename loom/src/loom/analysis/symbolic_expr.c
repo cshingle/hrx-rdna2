@@ -259,6 +259,29 @@ bool loom_symbolic_expr_context_try_lookup_summary(
   return true;
 }
 
+const loom_symbolic_term_t* loom_symbolic_expr_lookup_relative_bounds(
+    const loom_symbolic_expr_context_t* context, loom_value_id_t lower_bound,
+    loom_value_id_t upper_bound, int64_t* out_lower, int64_t* out_upper) {
+  const loom_symbolic_expr_memo_entry_t* lower =
+      loom_symbolic_expr_ready_memo_entry(context, lower_bound);
+  const loom_symbolic_expr_memo_entry_t* upper =
+      loom_symbolic_expr_ready_memo_entry(context, upper_bound);
+  if (!lower || !upper || !loom_symbolic_expr_is_linear(&lower->expression) ||
+      !loom_symbolic_expr_is_linear(&upper->expression) ||
+      lower->expression.term_count != 1 || upper->expression.term_count != 1) {
+    return NULL;
+  }
+  const loom_symbolic_term_t* base = lower->expression.terms;
+  const loom_symbolic_term_t* limit = upper->expression.terms;
+  if (base->value_id != limit->value_id ||
+      base->coefficient != limit->coefficient) {
+    return NULL;
+  }
+  *out_lower = lower->expression.constant;
+  *out_upper = upper->expression.constant;
+  return base;
+}
+
 // Prepares the index and current chunk for an absent ordinal without publishing
 // a new live row. Allocation failures leave the current live prefix intact.
 static iree_status_t loom_symbolic_expr_prepare_memo_storage(
@@ -439,17 +462,14 @@ static bool loom_symbolic_expr_projected_func_arg_representative(
     return false;
   }
 
-  for (uint8_t i = 0; i < loom_func_like_region_count(function); ++i) {
-    if (loom_func_like_region(function, i) != block->parent_region) {
-      continue;
-    }
-    if (!loom_func_like_region_projects_args(context->module, function, i)) {
-      return false;
-    }
-    *out_representative = arguments[arg_index];
-    return true;
+  const loom_region_t* region = block->parent_region;
+  if (region->parent_op != function.op ||
+      !loom_func_like_region_projects_args(context->module, function,
+                                           region->parent_index)) {
+    return false;
   }
-  return false;
+  *out_representative = arguments[arg_index];
+  return true;
 }
 
 static bool loom_symbolic_expr_checked_term_count(iree_host_size_t left_count,
@@ -1475,20 +1495,16 @@ static iree_status_t loom_symbolic_expr_retain_projection(
 
   loom_symbolic_projection_t projection = {
       .value_id = input->terms[0].value_id,
+      .relation_value_id = input->terms[0].relation_value_id,
       .scale = input->terms[0].coefficient,
       .offset = input->constant,
       .divisor = 1,
   };
-  loom_value_id_t source_value = input->terms[0].relation_value_id;
-  if (source_value == LOOM_VALUE_ID_INVALID) {
-    source_value = projection.value_id;
-  }
   if (projection.scale == 1 && projection.offset == 0) {
     const loom_symbolic_projection_t* source =
         loom_symbolic_expr_lookup_projection(context, input);
     if (source) {
       projection = *source;
-      source_value = projection.value_id;
     }
   }
   bool represented = false;
@@ -1504,7 +1520,7 @@ static iree_status_t loom_symbolic_expr_retain_projection(
     if (projection.offset != 0 && projection.divisor != 1) {
       loom_value_facts_t source_facts;
       IREE_RETURN_IF_ERROR(loom_symbolic_expr_context_lookup_facts(
-          context, source_value, &source_facts));
+          context, projection.relation_value_id, &source_facts));
       loom_symbolic_projection_refine(source_facts.known_divisor, &projection);
     }
     if (context->projections.count == context->projections.capacity) {

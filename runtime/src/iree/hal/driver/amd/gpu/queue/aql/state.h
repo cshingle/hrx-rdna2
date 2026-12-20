@@ -10,7 +10,7 @@
 #include "iree/async/frontier_tracker.h"
 #include "iree/base/cpu_data.h"
 #include "iree/base/internal/math.h"
-#include "iree/base/threading/thread.h"
+#include "iree/base/threading/mutex.h"
 #include "iree/hal/driver/amd/gpu/executable.h"
 #include "iree/hal/driver/amd/gpu/queue/aql/growth.h"
 #include "iree/hal/driver/amd/gpu/queue/aql/queue.h"
@@ -85,7 +85,7 @@ struct iree_hal_amd_gpu_aql_queue_t {
   // Optional device membership handoff, armed after successful construction.
   struct {
     // Transfers the zero-reference queue when device retirement is required.
-    bool (*fn)(void* user_data, iree_hal_queue_t* queue);
+    void (*fn)(void* user_data);
     // Borrowed device-owned slot, live through final device destruction.
     void* user_data;
   } release;
@@ -181,6 +181,8 @@ struct iree_hal_amd_gpu_aql_queue_t {
     iree_atomic_int64_t transfers;
     // Publisher enrolled for actual completion credit.
     iree_atomic_int32_t waiting;
+    // Fixed diagnostic prefix, only needed while the first action awaits it.
+    iree_hal_amd_gpu_feedback_checkpoint_t feedback;
   } completed;
   // Captures waiting for execution credit, outside the ready FIFO so native
   // scratch results cannot get stuck behind the work requiring that scratch.
@@ -229,11 +231,6 @@ struct iree_hal_amd_gpu_aql_queue_t {
   // GPU fixup values with initial capacity acquired during queue construction.
   iree_hal_amd_gpu_byte_storage_pool_t values;
 };
-
-// Reads the optional shader-feedback terminal outcome without consuming
-// reports.
-iree_status_code_t iree_hal_amd_gpu_aql_queue_feedback_failure(
-    const iree_hal_amd_gpu_aql_queue_t* queue);
 
 // Resumes capacity-parked captures through one coalesced publication entry.
 void iree_hal_amd_gpu_aql_queue_capacity_available(

@@ -48,6 +48,8 @@ above remain the ordinary entry point on every platform.
 | --- | --- | --- |
 | `--device=URI` | None | Shortcut constructing device `device` and pool `pool`. Mutually exclusive with `--devices`. |
 | `--devices=path` | None | Machine-local JSON declaring named devices and independent pools with their consumer membership, memory limits, and idle policy. |
+| `--sanitizer=checks` | `none` | Insert [kernel checks](#checking-kernels) for every model and provision their runtime services on every device. |
+| `--sanitizer-reporting=mode` | `default` | Select `default`, `report-only`, or `trap` for authored and inserted kernel checks. |
 | `--wait_mode=active\|blocking` | `active` | Completion-wait policy for every device. Overrides the machine file's `wait_mode`. Requests remain asynchronous. |
 | `--model=path` | None, repeatable | A local model card, serving deployment document, or directory containing `model.json`. |
 | `--model_catalog=path` | None | Read a managed model catalog once at startup. Additional `--model` flags register alongside it. Omitting both starts an empty registry. |
@@ -317,8 +319,8 @@ workspace is reclaimed before reloadable model data under pressure.
 Elastic backing fails during device-group initialization when the required
 mapping capabilities are unavailable. Model-specific resource requirements are
 checked during preparation. Neither path silently changes the memory policy.
-Address-sanitized devices require fixed backing so their allocations can be
-published to the sanitizer shadow state.
+With address checks enabled, the backing provider must also support publishing
+the bounds of each allocation.
 
 All listeners share one catalog, worker pool and connection budget. A port of
 zero requests an ephemeral port. One JSON `ready` record is written to stderr
@@ -334,6 +336,53 @@ curl --unix-socket /srv/run/loom-serve.sock http://localhost/v1/status
 The socket's parent directory must exist and permit creation. The same HTTP
 protocol runs over TCP and Unix sockets; the `localhost` origin in this curl
 command does not select another server over TCP.
+
+## Checking kernels
+
+This configuration checks memory accesses with the default elastic pool on
+an AMD GPU with shader notification support.
+
+```sh
+loom-serve --device='amdgpu:?asan_report_policy=fail-device' \
+  --sanitizer=asan --model=models/chat/model.json
+```
+
+`--sanitizer` accepts `access` (`asan`), `value`, `operation`, `race`
+(`tsan`), or a combination such as `'access|ubsan'`. `ubsan` selects
+`value` and `operation`. `all` selects all four checks. The policy applies
+to every service, including models registered and variants compiled after
+startup. With `--devices`, every device in the inventory must support the
+requested services. Put the report policy in each AMD device URI. Access
+checks work with both elastic and fixed pools. Fixed pools require zero
+`memory_bytes` and `memory_prewarm_bytes`.
+
+With elastic backing, each byte checked must be live and mapped. Workspace
+and persistent allocations have redzones on both sides. Sparse cache slices
+retain their native page layout. Unmapped gaps, trimmed pages, and padding
+past a slice's last byte remain poisoned. Large gaps share read-only shadow
+storage. The shadow uses memory outside the pool's `memory_bytes` budget.
+
+Address checks cannot detect a jump directly into another live allocation, a
+stale pointer after reuse, or an overrun between tensors inside one allocation.
+They also do not enforce read or write permissions on mapped pages.
+`--sanitizer=value` can check declared ranges such as valid page IDs.
+
+Bare URI parameters such as `?asan` provision services for existing checks.
+Only `--sanitizer` asks the compiler to insert checks. Authored operations can
+require additional services even with `--sanitizer=none`.
+
+On AMD GPUs, both `default` and `report-only` produce a structured access
+report on stderr and stop the wave that failed the check. `trap` requests a
+hardware trap and can lose source attribution. The device's report policy
+controls what happens when the host receives a report. ASan defaults to
+`report-only`, so an inference can succeed with incomplete output.
+`asan_report_policy=fail-device` fails the device and work that depends on it.
+Race reports default to `tsan_report_policy=fail-device`.
+
+The AMD shader notification path currently requires Linux. A host ThreadSanitizer
+build cannot reserve the GPU address shadow. Unsupported service requests fail
+during device creation. Logs can include device addresses and local paths.
+Review and redact them before sharing a report.
 
 ## Flagfiles and paths
 

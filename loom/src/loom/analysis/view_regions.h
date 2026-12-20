@@ -220,15 +220,11 @@ typedef struct loom_view_region_table_t {
   // Dense map from local value ordinal to region ID, or INVALID.
   loom_view_region_id_t* region_ids_by_value_ordinal;
 
-  // Per-local-value construction state for recursion guards.
-  uint8_t* states_by_value_ordinal;
-
-  // Root accesses, value invariance, and entry reads, indexed by local ordinal.
-  // Populated by analyze, including raw buffers and nested execution scopes.
+  // Construction guard, root accesses, invariance, and entry reads by ordinal.
   uint8_t* storage_flags_by_value_ordinal;
 
-  // Set before analysis to collect opaque uses and storage assumptions,
-  // including in nested regions. The caller supplies an empty result list.
+  // Set before analysis to collect opaque uses, storage assumptions, and
+  // execution guarantees for relocation. The caller supplies an empty list.
   loom_view_storage_relocation_t* relocation;
 
   // Memory spaces that may change through external acquisition, unknown
@@ -276,6 +272,9 @@ typedef struct loom_view_region_table_t {
 
   // Allocated entry count for regions.
   iree_host_size_t region_capacity;
+
+  // View-typed values in the closed domain, including captured sources.
+  iree_host_size_t view_count;
 } loom_view_region_table_t;
 
 static_assert(sizeof(loom_view_region_table_t) ==
@@ -333,6 +332,12 @@ loom_view_access_flags_t loom_view_region_table_root_access_flags(
 bool loom_view_region_table_root_has_opaque_uses(
     const loom_view_region_table_t* table, loom_value_id_t root_value_id);
 
+// True for the entry block and bodies reached from it solely through
+// nonempty counted loops. Requires relocation analysis of structured control
+// with nonlocal exits lowered. An intervening branch breaks the guarantee.
+bool loom_view_region_table_block_must_execute(
+    const loom_view_region_table_t* table, const loom_block_t* block);
+
 // Proves that an accessed storage root remains unchanged throughout the
 // analyzed domain. Local read-only access alone is insufficient: acquisition
 // may import another participant's writes, and unknown effects or incomparable
@@ -352,10 +357,10 @@ bool loom_view_region_table_access_is_stable(
 
 // Proves that an ordinary load observes contents unchanged since the analyzed
 // region's entry. Later writes do not invalidate this per-access fact. Earlier
-// writes, acquisition, and unknown effects exclude overlapping memory spaces;
-// repeated execution ends the forward prefix proof. This does not establish
-// stability before entry, address uniformity, or permission to ignore volatile
-// access. Requires completed analysis; performs no IR traversal.
+// writes, acquisition, and unknown effects exclude overlapping memory spaces.
+// Repeated regions preserve the prefix only when no iteration can invalidate
+// it. This does not establish stability before entry or address uniformity.
+// Volatile loads never qualify. Requires completed analysis.
 bool loom_view_region_table_reads_entry_contents(
     const loom_view_region_table_t* table, const loom_op_t* op);
 
@@ -381,6 +386,12 @@ loom_view_region_comparable_alias_scope(const loom_view_region_t* region) {
 // query below. This query neither allocates nor inspects source IR.
 bool loom_view_region_roots_are_disjoint(const loom_view_region_t* left,
                                          const loom_view_region_t* right);
+
+// Proves non-overlap within a common byte origin using only the retained
+// footprint bounds and affine or periodic offsets. Never allocates.
+bool loom_view_region_intervals_are_disjoint(
+    const loom_view_region_table_t* table, const loom_view_region_t* left,
+    const loom_view_region_t* right);
 
 // Proves that two ordinary memory observations cannot conflict using only
 // retained root and observation facts. Read-only pairs never conflict. A pair

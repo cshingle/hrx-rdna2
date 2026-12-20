@@ -295,7 +295,7 @@ static bool loom_aie2p_native_can_configure(
       return false;
     }
   }
-  for (const loom_kernel_async_stream_t* stream = worker->asynchronous.streams;
+  for (const loom_kernel_async_stream_t* stream = worker->asynchronous->streams;
        stream; stream = stream->next) {
     for (iree_host_size_t i = 0; i < stream->transfer_count; ++i) {
       const loom_movement_request_t* request = &stream->transfers[i].request;
@@ -313,10 +313,10 @@ static bool loom_aie2p_native_can_configure(
       const loom_view_region_t* source;
       const loom_view_region_t* destination;
       loom_view_region_table_try_lookup(
-          &worker->asynchronous.movement.view_regions, request->source.value_id,
-          &source);
+          &worker->asynchronous->movement.view_regions,
+          request->source.value_id, &source);
       loom_view_region_table_try_lookup(
-          &worker->asynchronous.movement.view_regions, request->dest.value_id,
+          &worker->asynchronous->movement.view_regions, request->dest.value_id,
           &destination);
       const bool ingress =
           request->source.memory_space == LOOM_VALUE_FACT_MEMORY_SPACE_GLOBAL;
@@ -382,7 +382,7 @@ static iree_status_t loom_aie2p_native_configure_channels(
         source_action->kind == LOOM_CHANNEL_PLAN_ACTION_KIND_ACQUIRE;
     if (reserve || acquire) {
       const loom_value_id_t record = loom_op_const_results(op)[0];
-      records[loom_local_value_domain_ordinal(&source->value_domain, record)] =
+      records[loom_local_value_domain_ordinal(source->value_domain, record)] =
           reserve ? position->reservation * channel->byte_stride : 0;
     }
     if (channel->replay.record_count) {
@@ -523,13 +523,23 @@ static bool loom_aie2p_native_select_autonomous_transfer(
       (external_stride % shim_dma->transfer_length_granularity) ||
       slot_stride / local_dma->transfer_length_granularity >
           (UINT64_C(1) << local_dma->step_size_bits) ||
-      !loom_storage_geometry_query(&source->facts.context, context->code.module,
-                                   external->type, &record)) {
+      !loom_storage_geometry_query(&source->facts->context,
+                                   context->code.module, external->type,
+                                   &record)) {
     return false;
   }
   uint32_t bytes = (uint32_t)request->transferred_byte_count;
   uint32_t step = (uint32_t)external_stride;
   uint32_t count = (uint32_t)transport->repetitions;
+  const uint32_t local_count = channel->replay.record_count
+                                   ? count / channel->replay.record_count
+                                   : count;
+  // Fully queued tasks still acquire each live FIFO credit. A longer
+  // sequence needs a reader that can issue refills before it returns.
+  if (ingress && local_count > loom_xdna_dma_queued_repetitions(local_dma) &&
+      !loom_aie2p_native_cursor_has_bounded_owner(realization, peer)) {
+    return false;
+  }
   uint32_t period = (uint32_t)phase->period;
   const loom_pipeline_transport_window_t* window = phase->window;
   if (window) {
@@ -554,10 +564,7 @@ static bool loom_aie2p_native_select_autonomous_transfer(
           &worker->repetition.shim_repetitions)) {
     return false;
   }
-  worker->repetition.count = (uint32_t)transport->repetitions;
-  if (channel->replay.record_count) {
-    worker->repetition.count /= channel->replay.record_count;
-  }
+  worker->repetition.count = local_count;
   worker->repetition.external_byte_offset = (uint32_t)begin;
   return true;
 }
@@ -728,8 +735,9 @@ static iree_status_t loom_aie2p_native_select(
         loom_aie2p_native_cursor_bind(
             cursor, channel->source->capacity, (uint32_t)i,
             source->completion.actions[j].maximum_admissions,
-            loom_cfg_execution_count_is_exact(&source->execution_counts,
-                                              op->parent_block->region_index),
+            loom_cfg_execution_count_on_return(
+                &source->execution_counts, op->parent_block->region_index) !=
+                UINT64_MAX,
             imported);
       }
     }
@@ -799,20 +807,20 @@ static iree_status_t loom_aie2p_native_select(
     bool configure = false;
     bool autonomous = false;
     if (source->transport.steps && !source->channel_repeat) {
-      loom_local_value_domain_restore(&source->value_domain);
+      loom_local_value_domain_restore(source->value_domain);
       autonomous =
           loom_aie2p_native_select_autonomous_transfer(context, realization, i);
       configure = !autonomous && !configuration_used &&
                   loom_aie2p_native_can_configure(context, realization, source);
-      loom_local_value_domain_release(&source->value_domain);
+      loom_local_value_domain_release(source->value_domain);
     }
     if (configure) {
       worker->execution = LOOM_AIE2P_NATIVE_EXECUTION_CONFIGURATION;
       configuration_used = true;
-      loom_local_value_domain_restore(&source->value_domain);
+      loom_local_value_domain_restore(source->value_domain);
       iree_status_t status = loom_aie2p_native_configure_channels(
           context, realization, source, worker);
-      loom_local_value_domain_release(&source->value_domain);
+      loom_local_value_domain_release(source->value_domain);
       IREE_RETURN_IF_ERROR(status);
       continue;
     }

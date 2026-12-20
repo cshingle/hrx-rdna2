@@ -6,14 +6,15 @@
 
 // Unicode utilities for text processing.
 //
-// Provides UTF-8 encoding/decoding, Unicode category classification, case
-// mapping, and normalization. Designed for tokenizer preprocessing with sparse
-// tables and arithmetic handling of regular Unicode ranges.
+// Provides UTF-8 encoding/decoding, Unicode category classification, and
+// case mapping. See unicode_normalization.h for normalization and
+// unicode_grapheme.h for extended grapheme cluster boundaries.
 
 #ifndef IREE_BASE_INTERNAL_UNICODE_H_
 #define IREE_BASE_INTERNAL_UNICODE_H_
 
 #include "iree/base/api.h"
+#include "iree/base/internal/math.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -38,12 +39,68 @@ extern "C" {
 // UTF-8 Codec
 //===----------------------------------------------------------------------===//
 
-// Decodes a single UTF-8 codepoint from |text| starting at |*position|.
-// Advances |*position| past the decoded sequence. Returns
-// IREE_UNICODE_REPLACEMENT_CHAR for invalid sequences (and advances by 1 byte).
+// Reads the first scalar in |size| available bytes. Returns its encoded width
+// or zero for empty, truncated, or malformed input. On failure |out_codepoint|
+// receives U+FFFD. A literal U+FFFD has width three.
 //
-// Precondition: |*position| < |text.size|. If called at end-of-input,
-// returns IREE_UNICODE_REPLACEMENT_CHAR without advancing (callers must guard).
+// Check the continuation bits (10xxxxxx) together for each width. The lower
+// bounds exclude overlong encodings. After that check only three-byte sequences
+// can encode surrogates and only four-byte sequences can exceed U+10FFFF.
+static IREE_ATTRIBUTE_ALWAYS_INLINE iree_host_size_t
+iree_unicode_utf8_decode_sequence(const uint8_t* bytes, iree_host_size_t size,
+                                  uint32_t* out_codepoint) {
+  if (!size) {
+    *out_codepoint = IREE_UNICODE_REPLACEMENT_CHAR;
+    return 0;
+  }
+  const uint32_t first = bytes[0];
+  if (first < 0x80) {
+    *out_codepoint = first;
+    return 1;
+  }
+  // Stray continuation bytes and overlong two-byte leads have no width.
+  if (IREE_UNLIKELY(first < 0xC2)) {
+    *out_codepoint = IREE_UNICODE_REPLACEMENT_CHAR;
+    return 0;
+  }
+  if (first < 0xE0) {
+    if (IREE_LIKELY(size >= 2 && (bytes[1] & 0xC0) == 0x80)) {
+      *out_codepoint = ((first & 0x1F) << 6) | (bytes[1] & 0x3F);
+      return 2;
+    }
+  } else if (first < 0xF0) {
+    if (IREE_LIKELY(size >= 3)) {
+      const uint32_t tail = iree_unaligned_load_le_u16(bytes + 1);
+      // Each half of the second byte's continuation range rules out one
+      // lead. E0 80..9F is overlong and ED A0..BF encodes a surrogate.
+      // Callers that only need the width can skip assembling the scalar.
+      const uint32_t forbidden_lead = (tail & 0x20) ? 0xED : 0xE0;
+      if (IREE_LIKELY((tail & 0xC0C0) == 0x8080 && first != forbidden_lead)) {
+        *out_codepoint = ((first & 0x0F) << 12) | ((tail & 0x3F) << 6) |
+                         ((tail >> 8) & 0x3F);
+        return 3;
+      }
+    }
+  } else if (size >= 4) {
+    const uint32_t word = iree_unaligned_load_le_u32(bytes);
+    // Include bit 3 so every illegal lead F5..FF produces a value above
+    // U+10FFFF. Dropping it would let F8..FC alias F0..F4.
+    const uint32_t scalar =
+        ((first & 0x0F) << 18) | (((word >> 8) & 0x3F) << 12) |
+        (((word >> 16) & 0x3F) << 6) | ((word >> 24) & 0x3F);
+    if (IREE_LIKELY((word & 0xC0C0C000u) == 0x80808000u && scalar >= 0x10000 &&
+                    scalar <= IREE_UNICODE_MAX_CODEPOINT)) {
+      *out_codepoint = scalar;
+      return 4;
+    }
+  }
+  *out_codepoint = IREE_UNICODE_REPLACEMENT_CHAR;
+  return 0;
+}
+
+// Decodes one codepoint from |text| starting at |*position|. Advances past
+// the decoded sequence, or returns U+FFFD and advances by one malformed byte.
+// At end of input returns U+FFFD without advancing.
 //
 // Example:
 //   iree_host_size_t position = 0;
@@ -56,69 +113,10 @@ iree_unicode_utf8_decode(iree_string_view_t text, iree_host_size_t* position) {
   if (*position >= text.size) {
     return IREE_UNICODE_REPLACEMENT_CHAR;
   }
-
-  const uint8_t* data = (const uint8_t*)text.data;
-  uint8_t first_byte = data[*position];
-
-  // Single byte (ASCII): 0xxxxxxx
-  if ((first_byte & 0x80) == 0) {
-    (*position)++;
-    return first_byte;
-  }
-
-  // Determine sequence length from leading byte.
-  iree_host_size_t sequence_length;
   uint32_t codepoint;
-  if ((first_byte & 0xE0) == 0xC0) {
-    sequence_length = 2;
-    codepoint = first_byte & 0x1F;
-  } else if ((first_byte & 0xF0) == 0xE0) {
-    sequence_length = 3;
-    codepoint = first_byte & 0x0F;
-  } else if ((first_byte & 0xF8) == 0xF0) {
-    sequence_length = 4;
-    codepoint = first_byte & 0x07;
-  } else {
-    (*position)++;
-    return IREE_UNICODE_REPLACEMENT_CHAR;
-  }
-
-  // Check we have enough bytes remaining.
-  if (*position + sequence_length > text.size) {
-    (*position)++;
-    return IREE_UNICODE_REPLACEMENT_CHAR;
-  }
-
-  // Decode continuation bytes.
-  for (iree_host_size_t i = 1; i < sequence_length; ++i) {
-    uint8_t continuation_byte = data[*position + i];
-    if ((continuation_byte & 0xC0) != 0x80) {
-      (*position)++;
-      return IREE_UNICODE_REPLACEMENT_CHAR;
-    }
-    codepoint = (codepoint << 6) | (continuation_byte & 0x3F);
-  }
-
-  // Validate codepoint range and overlong sequences.
-  bool valid = true;
-  if (codepoint > IREE_UNICODE_MAX_CODEPOINT) {
-    valid = false;
-  } else if (codepoint >= 0xD800 && codepoint <= 0xDFFF) {
-    valid = false;
-  } else if (sequence_length == 2 && codepoint < 0x80) {
-    valid = false;
-  } else if (sequence_length == 3 && codepoint < 0x800) {
-    valid = false;
-  } else if (sequence_length == 4 && codepoint < 0x10000) {
-    valid = false;
-  }
-
-  if (!valid) {
-    (*position)++;
-    return IREE_UNICODE_REPLACEMENT_CHAR;
-  }
-
-  *position += sequence_length;
+  const iree_host_size_t length = iree_unicode_utf8_decode_sequence(
+      (const uint8_t*)text.data + *position, text.size - *position, &codepoint);
+  *position += length ? length : 1;
   return codepoint;
 }
 
@@ -150,50 +148,93 @@ static inline iree_host_size_t iree_unicode_utf8_sequence_length(uint8_t byte) {
   return 1;  // Invalid/continuation byte: advance by 1
 }
 
-// Checks continuation bytes, shortest encoding, and Unicode scalar range.
-// |length| must be iree_unicode_utf8_sequence_length(bytes[0]) and all
-// |length| bytes must be available.
+// True when |bytes[0..length)| encodes exactly one Unicode scalar.
 static inline bool iree_unicode_utf8_is_valid_sequence(
     const uint8_t* bytes, iree_host_size_t length) {
-  if (length == 0 || length > 4) {
-    return false;
-  }
-
-  // Single byte (ASCII): valid if high bit is clear.
-  if (length == 1) {
-    return (bytes[0] & 0x80) == 0;
-  }
-
-  // Check continuation bytes are 10xxxxxx.
-  for (iree_host_size_t i = 1; i < length; ++i) {
-    if ((bytes[i] & 0xC0) != 0x80) {
-      return false;
-    }
-  }
-
-  // Check not overlong (minimal encoding) and valid codepoint range.
-  if (length == 2) {
-    // 2-byte: codepoint must be >= 0x80 (first payload nibble non-zero).
-    return (bytes[0] & 0x1E) != 0;
-  }
-  if (length == 3) {
-    // 3-byte: codepoint >= 0x800, and not surrogate (0xD800-0xDFFF).
-    uint32_t codepoint = ((uint32_t)(bytes[0] & 0x0F) << 12) |
-                         ((uint32_t)(bytes[1] & 0x3F) << 6) |
-                         (uint32_t)(bytes[2] & 0x3F);
-    return codepoint >= 0x800 && (codepoint < 0xD800 || codepoint > 0xDFFF);
-  }
-  // 4-byte: codepoint >= 0x10000 and <= 0x10FFFF.
-  uint32_t codepoint = ((uint32_t)(bytes[0] & 0x07) << 18) |
-                       ((uint32_t)(bytes[1] & 0x3F) << 12) |
-                       ((uint32_t)(bytes[2] & 0x3F) << 6) |
-                       (uint32_t)(bytes[3] & 0x3F);
-  return codepoint >= 0x10000 && codepoint <= IREE_UNICODE_MAX_CODEPOINT;
+  uint32_t codepoint;
+  return length && length <= IREE_UNICODE_UTF8_MAX_BYTE_LENGTH &&
+         iree_unicode_utf8_decode_sequence(bytes, length, &codepoint) == length;
 }
 
 // Returns the number of codepoints in a UTF-8 string.
 // Each invalid byte is counted as one codepoint (replacement character).
 iree_host_size_t iree_unicode_utf8_codepoint_count(iree_string_view_t text);
+
+// Returns the length in bytes of the ASCII prefix, rounded down to whole
+// 64-bit words. A non-ASCII byte can occur anywhere in the next word.
+static inline iree_host_size_t iree_unicode_ascii_word_prefix_length(
+    const char* data, iree_host_size_t size) {
+  const uint64_t high_bits = UINT64_C(0x8080808080808080);
+  const iree_host_size_t block_size = 64;
+  iree_host_size_t position = 0;
+  if (size >= block_size) {
+    // Short runs such as punctuation between multibyte scalars end in
+    // the first few words. Stop there without scanning a whole block.
+    while (position < block_size &&
+           !(iree_unaligned_load_le_u64(data + position) & high_bits)) {
+      position += sizeof(uint64_t);
+    }
+    if (position < block_size) {
+      return position;
+    }
+
+    // On long runs, combine independent loads into one test per block.
+    const iree_host_size_t block_end = size - size % block_size;
+    while (position < block_end) {
+      uint64_t bits = 0;
+      for (iree_host_size_t i = 0; i < block_size; i += sizeof(uint64_t)) {
+        bits |= iree_unaligned_load_le_u64(data + position + i);
+      }
+      if (bits & high_bits) {
+        break;
+      }
+      position += block_size;
+    }
+  }
+  // Locate the first mixed word in the last block or short span.
+  const iree_host_size_t word_end = size - size % sizeof(uint64_t);
+  while (position < word_end &&
+         !(iree_unaligned_load_le_u64(data + position) & high_bits)) {
+    position += sizeof(uint64_t);
+  }
+  return position;
+}
+
+// Returns the length in bytes of the ASCII prefix of |data[0..size)|.
+// Embedded NULs are ordinary ASCII. Loads stay within the supplied span.
+static inline iree_host_size_t iree_unicode_ascii_prefix_length(
+    const char* data, iree_host_size_t size) {
+  iree_host_size_t position = iree_unicode_ascii_word_prefix_length(data, size);
+  while (position < size && (uint8_t)data[position] < 0x80) {
+    ++position;
+  }
+  return position;
+}
+
+// Counts leading bytes in the inclusive range [first, last] within ASCII.
+static inline iree_host_size_t iree_unicode_ascii_range_prefix_length(
+    const char* data, iree_host_size_t size, uint8_t first, uint8_t last) {
+  const uint64_t lanes = UINT64_C(0x0101010101010101);
+  iree_host_size_t position = 0;
+  while (size - position >= sizeof(uint64_t)) {
+    uint64_t word = iree_unaligned_load_le_u64(data + position);
+    // In-range bytes neither borrow nor carry into the next lane. The
+    // first high bit marks a non-ASCII byte, underflow below first, or
+    // overflow past last. Only that first lane is reliable.
+    uint64_t outside =
+        (word | (word - lanes * first) | (word + lanes * (0x7F - last))) &
+        (lanes * 0x80);
+    if (outside) {
+      return position + iree_math_count_trailing_zeros_u64(outside) / 8;
+    }
+    position += sizeof(uint64_t);
+  }
+  while (position < size && (uint8_t)data[position] >= first &&
+         (uint8_t)data[position] <= last) {
+    ++position;
+  }
+  return position;
+}
 
 // Validates that |text| contains only valid UTF-8 sequences.
 // Returns true if valid, false if any invalid sequences are found.
@@ -221,7 +262,7 @@ iree_host_size_t iree_unicode_utf8_incomplete_tail_length(
 //===----------------------------------------------------------------------===//
 
 // General category flags.
-// Bits 0-6 encode the major category (first letter of Unicode
+// Bits 0-6 encode the major category (first letter of Unicode 15.1
 // General_Category). Bit 7 records Unicode 8.0 Mn (Nonspacing Mark) for
 // BERT accent stripping, independently of newer major categories.
 typedef enum iree_unicode_category_e {
@@ -239,143 +280,12 @@ typedef enum iree_unicode_category_e {
   IREE_UNICODE_CATEGORY_MARK_NONSPACING = 1 << 7,
 } iree_unicode_category_t;
 
-//===----------------------------------------------------------------------===//
-// Internal Table Structures
-//===----------------------------------------------------------------------===//
+// Returns one major category and the independent nonspacing mark flag.
+// Surrogates, unassigned codepoints, and out-of-range values return Other.
+iree_unicode_category_t iree_unicode_category(uint32_t codepoint);
 
-// Category range entry for binary search lookup.
-typedef struct iree_unicode_category_range_t {
-  uint32_t start;
-  uint32_t end;
-  uint8_t category;
-} iree_unicode_category_range_t;
-
-// Direction-specific case mapping entry (codepoint -> target).
-// Used by the split uppercase_mappings and lowercase_mappings tables.
-// Smaller struct (8 bytes vs 12 bytes) improves cache efficiency.
-typedef struct iree_unicode_case_mapping_simple_t {
-  uint32_t codepoint;
-  uint32_t target;
-} iree_unicode_case_mapping_simple_t;
-
-// Singleton flag for NFD decomposition entries. Set in the high bit of the
-// base field for 1:1 decompositions (like CJK Compatibility Ideographs).
-// For NFC normalization, only singleton decompositions are applied.
-#define IREE_UNICODE_NFD_SINGLETON_FLAG 0x80000000u
-#define IREE_UNICODE_NFD_BASE_MASK 0x7FFFFFFFu
-
-// NFD decomposition entry (codepoint -> base + combining mark).
-// The base field's high bit indicates singleton (see above); use the mask
-// to extract the actual base codepoint.
-// The combining field is 0 for singleton decompositions or the combining mark
-// codepoint for 2-codepoint decompositions.
-typedef struct iree_unicode_nfd_mapping_t {
-  uint32_t codepoint;
-  uint32_t base;
-  uint32_t combining;  // 0 if singleton, else the combining mark.
-} iree_unicode_nfd_mapping_t;
-
-// Canonical Combining Class (CCC) entry for combining marks.
-typedef struct iree_unicode_ccc_entry_t {
-  uint32_t codepoint;
-  uint8_t ccc;
-} iree_unicode_ccc_entry_t;
-
-// NFC composition pair: (base, combining) -> composed.
-typedef struct iree_unicode_nfc_pair_t {
-  uint32_t base;
-  uint32_t combining;
-  uint32_t composed;
-} iree_unicode_nfc_pair_t;
-
-// NFC canonical decomposition entry for NFC_QC=No characters.
-// Contains the fully-expanded (recursive) canonical decomposition.
-// Unused target slots are zero. Sorted by codepoint for binary search.
-typedef struct iree_unicode_nfc_decomp_t {
-  uint32_t codepoint;
-  uint32_t target[3];  // Decomposed codepoints (0-terminated).
-} iree_unicode_nfc_decomp_t;
-
-// Maximum length of an NFKD decomposition.
-// The longest is U+FDFA (Arabic ligature) which decomposes to 18 codepoints.
-#define IREE_UNICODE_NFKD_MAX_DECOMPOSITION_LENGTH 18
-
-// NFKD compatibility decomposition entry.
-// Sorted by codepoint for binary search.
-//
-// Short decompositions (length <= 4) are stored inline in |inline_targets|.
-// Long decompositions use |offset| to index into the overflow array.
-typedef struct iree_unicode_nfkd_mapping_t {
-  uint32_t codepoint;
-  uint16_t length;             // Number of codepoints in decomposition (1-18).
-  uint16_t offset;             // For length > 4: index into overflow array.
-  uint32_t inline_targets[4];  // Inline storage for short decompositions.
-} iree_unicode_nfkd_mapping_t;
-
-// Binary search fallback for category lookup (defined in unicode.c).
-iree_unicode_category_t iree_unicode_category_lookup(uint32_t codepoint);
-
-// Direct lookup table for Latin-1 Supplement (U+0080-U+00FF).
-extern const uint8_t iree_unicode_latin1_categories[128];
-
-// Returns the general category of |codepoint|.
-static IREE_ATTRIBUTE_ALWAYS_INLINE iree_unicode_category_t
-iree_unicode_category(uint32_t codepoint) {
-  // Fast path for ASCII.
-  if (codepoint < 0x80) {
-    if (codepoint >= 'A' && codepoint <= 'Z') {
-      return IREE_UNICODE_CATEGORY_LETTER;
-    }
-    if (codepoint >= 'a' && codepoint <= 'z') {
-      return IREE_UNICODE_CATEGORY_LETTER;
-    }
-    if (codepoint >= '0' && codepoint <= '9') {
-      return IREE_UNICODE_CATEGORY_NUMBER;
-    }
-    if (codepoint < 0x20 || codepoint == 0x7F) {
-      return IREE_UNICODE_CATEGORY_OTHER;
-    }
-    if (codepoint == ' ') {
-      return IREE_UNICODE_CATEGORY_SEPARATOR;
-    }
-    if ((codepoint >= '!' && codepoint <= '/') ||
-        (codepoint >= ':' && codepoint <= '@') ||
-        (codepoint >= '[' && codepoint <= '`') ||
-        (codepoint >= '{' && codepoint <= '~')) {
-      if (codepoint == '$' || codepoint == '+' || codepoint == '<' ||
-          codepoint == '=' || codepoint == '>' || codepoint == '^' ||
-          codepoint == '`' || codepoint == '|' || codepoint == '~') {
-        return IREE_UNICODE_CATEGORY_SYMBOL;
-      }
-      return IREE_UNICODE_CATEGORY_PUNCTUATION;
-    }
-  }
-  // Fast path for Latin-1 Supplement (U+0080-U+00FF).
-  if (codepoint <= 0xFF) {
-    return (iree_unicode_category_t)
-        iree_unicode_latin1_categories[codepoint - 0x80];
-  }
-  // Fast path for Latin Extended-A/B and IPA Extensions (U+0100-U+02C1).
-  if (codepoint <= 0x02C1) {
-    return IREE_UNICODE_CATEGORY_LETTER;
-  }
-  // Fast path for CJK Unified Ideographs (U+4E00-U+9FFF).
-  if (codepoint >= 0x4E00 && codepoint <= 0x9FFF) {
-    return IREE_UNICODE_CATEGORY_LETTER;
-  }
-  // Fast path for Hiragana (U+3041-U+3096).
-  if (codepoint >= 0x3041 && codepoint <= 0x3096) {
-    return IREE_UNICODE_CATEGORY_LETTER;
-  }
-  // Fast path for Katakana (U+30A1-U+30FA).
-  if (codepoint >= 0x30A1 && codepoint <= 0x30FA) {
-    return IREE_UNICODE_CATEGORY_LETTER;
-  }
-  return iree_unicode_category_lookup(codepoint);
-}
-
-// Union of the major category bits of all Unicode scalars in the inclusive
-// non-ASCII interval [first, last]. Unassigned scalars belong to Other.
+// Union of the major category bits of all non-ASCII Unicode scalars in
+// the inclusive interval [first, last]. Unassigned scalars belong to Other.
 // Empty intervals, including surrogate-only intervals, have no categories.
 // The independent MARK_NONSPACING flag is excluded.
 iree_unicode_category_t iree_unicode_non_ascii_categories(uint32_t first,
@@ -502,6 +412,14 @@ bool iree_unicode_is_hangul(uint32_t codepoint);
 // Case Mapping
 //===----------------------------------------------------------------------===//
 
+// Eight-byte entry in a direction-specific simple case mapping table.
+typedef struct iree_unicode_case_mapping_simple_t {
+  // Source codepoint, the search key within the table.
+  uint32_t codepoint;
+  // Corresponding uppercase or lowercase codepoint.
+  uint32_t target;
+} iree_unicode_case_mapping_simple_t;
+
 // Returns the number of lowercase codepoints written to |out| (1 or 2).
 // |out| must have space for at least 2 codepoints.
 //
@@ -519,173 +437,6 @@ iree_host_size_t iree_unicode_to_lower(uint32_t codepoint, uint32_t out[2]);
 // expansions such as U+00DF (ß) to "SS". Locale-specific rules are not applied.
 // Codepoints with no uppercase mapping are returned unchanged.
 iree_host_size_t iree_unicode_to_upper(uint32_t codepoint, uint32_t out[3]);
-
-//===----------------------------------------------------------------------===//
-// Simple NFD Decomposition
-//===----------------------------------------------------------------------===//
-
-// Returns the NFD base character of |codepoint| (strips combining marks).
-// For precomposed characters like 'é' (U+00E9), returns 'e' (U+0065).
-// For characters without decomposition, returns |codepoint| unchanged.
-//
-// This is a simplified 1:1 mapping suitable for BERT-style accent stripping.
-// It handles common Latin, Greek, and Cyrillic accented characters.
-// For full decomposition (1:N mappings), use iree_unicode_decompose().
-uint32_t iree_unicode_nfd_base(uint32_t codepoint);
-
-// Full canonical (NFD) decomposition of |codepoint| into constituent
-// codepoints. Writes decomposed codepoints to |out_codepoints| and returns the
-// count. |out_codepoints| must have space for at least 4 codepoints.
-//
-// Handles:
-// - Hangul syllables (U+AC00-U+D7A3): algorithmic decomposition to 2-3 Jamo
-// - Precomposed Latin/Greek/Cyrillic: table lookup returning base + combining
-// - Characters without decomposition: returns the input unchanged (count=1)
-//
-// Used for NFD normalization and accent stripping. For accent stripping,
-// decompose then filter out combining marks (codepoints with CCC > 0).
-//
-// Example: '뮨' (U+BBA8) -> [U+1106, U+1172, U+11AB] (count=3)
-// Example: 'é' (U+00E9) -> [U+0065, U+0301] (count=2, base + combining acute)
-// Example: 'A' (U+0041) -> [U+0041] (count=1, unchanged)
-iree_host_size_t iree_unicode_decompose(uint32_t codepoint,
-                                        uint32_t* out_codepoints);
-
-//===----------------------------------------------------------------------===//
-// Unicode Composition
-//===----------------------------------------------------------------------===//
-
-// Returns the Canonical Combining Class (CCC) for |codepoint|.
-// Returns 0 for base characters (starters), non-zero for combining marks.
-// CCC values are used to canonically order combining marks.
-uint8_t iree_unicode_ccc(uint32_t codepoint);
-
-// Looks up a canonical composition: base + combining -> composed.
-// Returns the composed codepoint, or 0 if no composition exists.
-// This is a building block for NFC normalization.
-uint32_t iree_unicode_compose_pair(uint32_t base, uint32_t combining);
-
-// Applies canonical ordering and composition to UTF-8 input.
-// Writes result to |out_buffer| (max |capacity| bytes).
-// Returns the output length in |*out_length|.
-//
-// IMPORTANT: This is NOT full NFC normalization. It performs:
-//   1. Canonical ordering (sort combining marks by CCC)
-//   2. Canonical composition (combine base + combining -> precomposed)
-//
-// It does NOT perform NFD decomposition first, which full NFC requires.
-// Full NFC is: Compose(Decompose(input)). This function only does Compose().
-//
-// This is sufficient when:
-//   - Input is already in NFD form (fully decomposed)
-//   - Input is already in NFC form (nothing to compose)
-//   - Input is from typical user keyboards (OS normalizes to NFC)
-//
-// This may produce incorrect results when:
-//   - Input has precomposed characters followed by additional combining marks
-//     that would interact differently if the precomposed char were decomposed
-//   - Example: é (U+00E9) + combining mark might need decomposition first
-//
-// For tokenizer use cases (BERT, GPT, LLaMA), this limitation is acceptable:
-//   - BERT uses NFD + accent stripping, not NFC
-//   - GPT-2/LLaMA use no normalizer at all
-//   - Real-world input text is typically already NFC from OS input methods
-//
-// If full NFC is needed later, add iree_unicode_nfc() that decomposes first.
-//
-// Buffer requirements:
-//   |capacity| must be >= input.size (output can only shrink via composition).
-//   Uses a small fixed internal buffer (~128 bytes) for processing.
-//
-// Combining sequence limit:
-//   Returns IREE_STATUS_RESOURCE_EXHAUSTED if any combining sequence exceeds
-//   32 codepoints (starter + combining marks). This limit exceeds Unicode's
-//   Stream-Safe Text Format (30 characters) and handles all real-world text.
-//
-// Requires valid UTF-8 input. Behavior is undefined for invalid sequences.
-iree_status_t iree_unicode_compose(iree_string_view_t input,
-                                   iree_host_size_t capacity, char* out_buffer,
-                                   iree_host_size_t* out_length);
-
-// Applies full NFC (Canonical Composition) normalization to UTF-8 input.
-// This performs the complete NFC algorithm:
-//   1. NFD decomposition (canonically decompose all characters)
-//   2. Canonical ordering (sort combining marks by CCC)
-//   3. Canonical composition (combine base + combining -> precomposed)
-//
-// Unlike iree_unicode_compose() which only performs steps 2-3, this function
-// handles characters that require decomposition first, such as:
-//   - CJK Compatibility Ideographs (U+2F800-U+2FA1D)
-//   - Characters with canonical decompositions that differ from their form
-//
-// Use this function when processing text that may contain non-NFC characters,
-// such as tokenizer inputs from arbitrary sources.
-//
-// Buffer requirements:
-//   |out_capacity| should be >= input.size * 4 to handle worst-case NFD
-//   expansion (Hangul syllables can decompose to 3 Jamo, each up to 3 bytes
-//   UTF-8). In practice, most text does not expand significantly.
-//
-// Requires valid UTF-8 input. Behavior is undefined for invalid sequences.
-iree_status_t iree_unicode_nfc(iree_string_view_t input,
-                               iree_host_size_t out_capacity, char* out_buffer,
-                               iree_host_size_t* out_length);
-
-// Decomposes only singleton mappings and Hangul syllables.
-// Writes decomposed codepoints to |out_codepoints| (must have space for 4).
-// Returns the number of codepoints written (1-3).
-//
-// This is a subset of full decomposition, handling only:
-// - Hangul syllables (U+AC00-U+D7A3): algorithmic decomposition to 2-3 Jamo
-// - CJK Compatibility Ideographs: singleton decomposition to canonical form
-// - All other characters: unchanged (including precomposed like é)
-//
-// Used by NFC normalization where precomposed characters should be preserved,
-// but compatibility mappings and Hangul must still be decomposed for proper
-// canonical composition.
-//
-// Unlike iree_unicode_decompose() which decomposes ALL precomposed characters
-// (for accent stripping), this function preserves them (é stays as é).
-iree_host_size_t iree_unicode_decompose_singleton(uint32_t codepoint,
-                                                  uint32_t* out_codepoints);
-
-// Decomposes a codepoint for NFC canonical normalization.
-// Writes decomposed codepoints to |out_codepoints| (must have space for 4).
-// Returns the number of codepoints written (1-4).
-//
-// Handles ALL NFC-required decompositions:
-// - Hangul syllables (U+AC00-U+D7A3): algorithmic decomposition to 2-3 Jamo
-// - CJK Compatibility Ideographs: singleton decomposition to canonical form
-// - NFC_QC=No characters: full recursive canonical decomposition (singletons,
-//   Indic nukta combinations, Tibetan subjoined, Hebrew dagesh, Musical
-//   symbols)
-// - All other characters: unchanged
-//
-// Unlike iree_unicode_decompose_singleton, this function handles the complete
-// set of characters that must be decomposed for NFC correctness, including
-// multi-codepoint canonical decompositions and singleton NFC_QC=No characters
-// not in the CJK compatibility range.
-iree_host_size_t iree_unicode_decompose_nfc_canonical(uint32_t codepoint,
-                                                      uint32_t* out_codepoints);
-
-// NFKD (Normalization Form Compatibility Decomposition) of |codepoint|.
-// Writes decomposed codepoints to |out_codepoints|.
-// |out_codepoints| must have space for
-// IREE_UNICODE_NFKD_MAX_DECOMPOSITION_LENGTH codepoints (18). Returns the
-// number of codepoints written (1-18).
-//
-// NFKD = NFD (canonical decomposition) + compatibility decomposition:
-// - Canonical (NFD): é → e + combining acute (preserves visual appearance)
-// - Compatibility (K): ﬁ → fi, ① → 1, ㎞ → km (normalizes for comparison)
-//
-// Handles:
-// - Compatibility decompositions (table lookup)
-// - Hangul syllables (algorithmic to 2-3 Jamo)
-// - Recursive canonical decomposition on results
-//
-// Used by NFKD normalizer for tokenizers like XLNet and ALBERT.
-iree_host_size_t iree_unicode_decompose_nfkd(uint32_t codepoint,
-                                             uint32_t* out_codepoints);
 
 #ifdef __cplusplus
 }  // extern "C"

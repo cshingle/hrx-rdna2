@@ -16,19 +16,29 @@
 extern "C" {
 #endif
 
+// Storage option for the two Loom encode imports. Only the tokenizer flags
+// in the low bits are passed to the tokenizer.
+enum { LOOM_RUNTIME_INPUT_ENCODE_FLAG_ALLOW_SHORT_BUFFER = 1u << 16 };
+
 // Synchronous model-input capabilities, with no model policy or device access.
 // The "input" module exports:
 //   require(i32 condition, buffer diagnostic)
 //   encode(buffer text, i32 flags, i64 capacity)
 //       -> (buffer little_endian_ids, i64 count)
+//   encode_marked(buffer text, i32 flags, i64 capacity, buffer markers)
+//       -> (buffer little_endian_ids, i64 count)
 //   decode(buffer little_endian_ids, i32 flags, i64 byte_capacity)
 //       -> (buffer text, i64 byte_length)
 //   lookup(buffer token) -> i32 id
-// encode retains at most capacity IDs and returns a zero-padded capacity*4 byte
-// buffer plus its live count. A capacity of -1 measures the complete input
-// with the same flags and returns an empty ID buffer and the exact count.
-// The encoder drains IDs into fixed scratch in this mode. Other negative
-// capacities are invalid. Flags use iree_tokenizer_encode_flags_t:
+// encode retains at most capacity IDs and returns a zero-padded capacity*4
+// byte buffer plus its live count. ALLOW_SHORT_BUFFER (65536) permits any
+// length from count to capacity in whole ID slots, with unused slots still
+// zeroed. The ID sequence and count are independent of this storage option.
+// A capacity of -1 measures the complete input with the same flags, using
+// fixed scratch and returning an empty ID buffer and the exact count. Other
+// negative capacities are invalid.
+//
+// Tokenizer flags use iree_tokenizer_encode_flags_t.
 // ADD_SPECIAL_TOKENS (4) enables tokenizer-defined framing, and
 // NO_SPECIAL_TOKEN_MATCHING (8) encodes literal special-token spellings as
 // ordinary text. Zero selects raw encoding with special-token matching. Every
@@ -36,6 +46,16 @@ extern "C" {
 // no result channel in this ID-only capability. Other flag bits are rejected.
 // A caller requiring the entire text requests one more ID than its limit and
 // rejects a returned count above that limit instead of accepting truncation.
+//
+// encode_marked performs the same encoding and translates a read/write
+// table disjoint from the text. Each little-endian u32 (tag, start, length)
+// triple selects a nonempty input byte range, ordered and non-overlapping.
+// On success start and length are output token positions and counts. Each
+// range must cover whole, consecutive pre-normalization matches of the same
+// ID and byte width. A partial, missing, or truncated match yields (tag, 0,
+// 0). Tags are opaque. The returned count must fit u32. The table is only
+// usable on success. Measurement resolves markers without retaining IDs.
+//
 // decode consumes every ID and returns a zero-padded byte_capacity buffer with
 // its live UTF-8 byte length. Insufficient capacity fails with
 // RESOURCE_EXHAUSTED; it never returns partial text. Flags use
@@ -47,8 +67,8 @@ extern "C" {
 // require propagates INVALID_ARGUMENT with the source diagnostic when condition
 // is zero. The environment and optional tokenizer are borrowed for the module
 // lifetime. A NULL tokenizer supports cold input validation only;
-// encode/decode/lookup then fail with FAILED_PRECONDITION. No request bytes are
-// retained after a call. On failure *out_module is NULL.
+// encoding, decoding, and lookup then fail with FAILED_PRECONDITION. No
+// request bytes are retained after a call. On failure *out_module is NULL.
 iree_status_t loom_runtime_input_module_create(
     iree_vm_environment_t* environment, const iree_tokenizer_t* tokenizer,
     iree_allocator_t host_allocator, iree_vm_module_t** out_module);

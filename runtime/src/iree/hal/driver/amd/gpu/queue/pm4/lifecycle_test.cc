@@ -205,7 +205,15 @@ class Pm4LifecycleTest : public ::testing::Test {
     iree_atomic_store(&queue_.native_failure,
                       amdf_make_api_status(AMDF_STATUS_CODE_DEVICE_LOST),
                       iree_memory_order_relaxed);
-    iree_hal_amd_gpu_pm4_queue_close(&queue_.base);
+    // Hand final release to this fixture with real captures still issued.
+    iree_hal_amd_gpu_pm4_queue_set_release(
+        &queue_.base,
+        [](void* data) {
+          EXPECT_TRUE(iree_hal_amd_gpu_pm4_queue_is_closed(
+              static_cast<iree_hal_queue_t*>(data)));
+        },
+        &queue_.base);
+    iree_hal_amd_gpu_pm4_queue_destroy(&queue_.base);
   }
   void FailFeedback() {
     feedback_.context = &context_;
@@ -536,6 +544,53 @@ TEST_F(Pm4LifecycleTest, PublicationFailureRetiresWithoutSignalingSuccess) {
       iree_hal_amd_gpu_signal_query_retirement(readers_[0], &completion_code));
   EXPECT_EQ(completion_code, IREE_STATUS_ABORTED);
   iree_hal_semaphore_release(rejected_signal);
+}
+
+TEST_F(Pm4LifecycleTest, OrdinaryDispatchDoesNotJoinPeerReports) {
+  Capture();
+  EnableNativeCompletion();
+  feedback_.context = &context_;
+  feedback_.control = &feedback_control_;
+  feedback_control_.dropped_packet_count = 1;
+  queue_.options.feedback = &feedback_;
+  native_access_ended_ = true;
+  CompletePiece(0);
+  EXPECT_TRUE(Poll());
+  EXPECT_EQ(diagnostics_, 0u);
+  EXPECT_EQ(destroyed_, 6u);
+  ExpectFrontier(1, true);
+  uint64_t value = 0;
+  IREE_EXPECT_OK(iree_hal_semaphore_query(semaphore_, &value));
+  EXPECT_EQ(value, 1u);
+}
+
+TEST_F(Pm4LifecycleTest, ReportingDispatchJoinsDeliveryWithoutPollingNative) {
+  function_.launch.uses_feedback = true;
+  Capture();
+  EnableNativeCompletion();
+  feedback_.context = &context_;
+  feedback_.control = &feedback_control_;
+  feedback_control_.dropped_packet_count = 1;
+  queue_.options.feedback = &feedback_;
+  native_access_ended_ = true;
+  CompletePiece(0);
+  iree_hal_amd_gpu_completion_wait_t wait = {};
+  EXPECT_FALSE(Poll(&wait));
+  EXPECT_EQ(wait.address, nullptr);
+  EXPECT_EQ(diagnostics_, 0u);
+  EXPECT_EQ(destroyed_, 0u);
+  ExpectPending();
+  ExpectFrontier(1, false);
+
+  iree_hal_amd_gpu_feedback_drain(&feedback_);
+  EXPECT_EQ(diagnostics_, 1u);
+  ++feedback_control_.dropped_packet_count;
+  EXPECT_TRUE(Poll());
+  EXPECT_EQ(destroyed_, 6u);
+  ExpectFrontier(1, true);
+  uint64_t value = 0;
+  IREE_EXPECT_OK(iree_hal_semaphore_query(semaphore_, &value));
+  EXPECT_EQ(value, 1u);
 }
 
 TEST_F(Pm4LifecycleTest, ShaderFailureWaitsForIssuedCompletion) {

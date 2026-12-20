@@ -23,20 +23,17 @@ class RegexBranches : public ::testing::Test {
     IREE_ASSERT_OK(iree_tokenizer_regex_compile_and_load(
         iree_make_cstring_view(pattern), 0, iree_allocator_system(), &dfa_,
         &storage_, &error));
-    IREE_ASSERT_OK(iree_tokenizer_regex_stride_allocate(
-        &dfa_, iree_allocator_system(), &stride_));
   }
 
   ~RegexBranches() override {
-    iree_tokenizer_regex_stride_free(stride_, iree_allocator_system());
     iree_allocator_free(iree_allocator_system(), storage_);
   }
 
   void Check(const std::string& text, const std::vector<std::string>& expected,
-             size_t chunk_size, bool use_stride) {
+             size_t chunk_size) {
     SCOPED_TRACE(::testing::Message()
                  << "text=" << ::testing::PrintToString(text)
-                 << " chunk=" << chunk_size << " stride=" << use_stride);
+                 << " chunk=" << chunk_size);
     Capture capture = {text, {}};
     if (chunk_size == 0) {
       IREE_ASSERT_OK(iree_tokenizer_regex_exec(
@@ -59,7 +56,7 @@ class RegexBranches : public ::testing::Test {
         }
         IREE_ASSERT_OK(iree_tokenizer_regex_exec_feed(
             &dfa_, &state, iree_make_string_view(text.data() + offset, count),
-            offset, use_stride ? stride_ : nullptr, Collect, &capture));
+            offset, Collect, &capture));
         offset += count;
       }
       IREE_ASSERT_OK(iree_tokenizer_regex_exec_finalize(
@@ -71,10 +68,8 @@ class RegexBranches : public ::testing::Test {
 
   void CheckAllBoundaries(const std::string& text,
                           const std::vector<std::string>& expected) {
-    Check(text, expected, 0, false);
-    for (size_t chunk = 1; chunk <= text.size(); ++chunk) {
-      Check(text, expected, chunk, false);
-      Check(text, expected, chunk, true);
+    for (size_t chunk = 0; chunk <= text.size(); ++chunk) {
+      Check(text, expected, chunk);
     }
   }
 
@@ -98,8 +93,6 @@ class RegexBranches : public ::testing::Test {
   iree_tokenizer_regex_dfa_t dfa_ = {};
   // Serialized DFA storage owned by this test instance.
   uint8_t* storage_ = nullptr;
-  // Optional ASCII accelerator built from the same DFA.
-  iree_tokenizer_regex_stride_t* stride_ = nullptr;
 };
 
 TEST_F(RegexBranches, GreedyContinuationThroughNonAcceptingStates) {
@@ -110,7 +103,25 @@ TEST_F(RegexBranches, GreedyContinuationThroughNonAcceptingStates) {
   CheckAllBoundaries("\u00a0\n\u2003\n  x", {"\u00a0\n\u2003\n", " ", " "});
 }
 
-TEST_F(RegexBranches, StrideCommitsWhenTheWinningBranchDies) {
+TEST_F(RegexBranches, LookaheadOnSpaceCanPreemptAnAdjacentWord) {
+  ASSERT_NO_FATAL_FAILURE(Compile(R"( (?!A)| ?\p{L}+)"));
+  CheckAllBoundaries("one Alpha beta Another",
+                     {"one", " Alpha", " ", "beta", " Another"});
+}
+
+TEST_F(RegexBranches, LastSuccessfulLookaheadPreemptsLongerFallback) {
+  ASSERT_NO_FATAL_FAILURE(Compile(R"([a!]+(?!\w)|[a!]+)"));
+  CheckAllBoundaries("a!a!aaab", {"a!a", "!aaa"});
+  CheckAllBoundaries("a!a!aaa", {"a!a!aaa"});
+}
+
+TEST_F(RegexBranches, GapsBeforeCategoryAndExactStarts) {
+  ASSERT_NO_FATAL_FAILURE(Compile(R"(^a|\p{N}+|[一-丁]+)"));
+  CheckAllBoundaries("a long gap with another a Ωé٢3ø丁一!",
+                     {"a", "٢3", "丁一"});
+}
+
+TEST_F(RegexBranches, CommitsWhenTheWinningBranchDies) {
   // All 64 branches are alive at the start. After 'ab', only the lower
   // priority branch ab+c can continue. Skipping that state would delay the
   // match of 'a' until its endpoint is no longer available for replay.
@@ -122,9 +133,8 @@ TEST_F(RegexBranches, StrideCommitsWhenTheWinningBranchDies) {
   std::string text =
       "a" + std::string(2 * IREE_TOKENIZER_UTIL_REGEX_REWIND_BUFFER_SIZE, 'b') +
       "z63!";
-  Check(text, {"a", "z63!"}, 0, false);
-  Check(text, {"a", "z63!"}, 1, false);
-  Check(text, {"a", "z63!"}, 1, true);
+  Check(text, {"a", "z63!"}, 0);
+  Check(text, {"a", "z63!"}, 1);
 }
 
 TEST_F(RegexBranches, StartAnchorWithLookahead) {
@@ -303,16 +313,30 @@ TEST_F(RegexBranches, InitialMismatchDisablesAnchoredContinuations) {
   CheckAllBoundaries("!\u00E9x\u00E9y", {"\u00E9y"});
 }
 
+TEST_F(RegexBranches, SearchAcrossAsciiGapsResumesInsideRejectedMatches) {
+  ASSERT_NO_FATAL_FAILURE(Compile(R"(^a|b[0-9]+!|\p{N}+)"));
+  CheckAllBoundaries("a----ab12...ab3!--\u0664..9",
+                     {"a", "12", "b3!", "\u0664", "9"});
+}
+
 TEST_F(RegexBranches, RepeatingRunsStopAtLookaheadAndNonAsciiInput) {
   ASSERT_NO_FATAL_FAILURE(Compile(R"([a\u00E9]+(?!z)|[a-z]+)"));
   CheckAllBoundaries("aaaaaaaz \u00E9aaa\u00E9z",
                      {"aaaaaa", "az", "\u00E9aaa", "z"});
 }
 
+TEST_F(RegexBranches, DifferentBytesLoopInTheSameRowButChangeLookahead) {
+  ASSERT_NO_FATAL_FAILURE(Compile(R"([@a]+(?!\w)|[@a]+|z)"));
+  // Only '@' satisfies the lookahead. The first branch takes everything
+  // before the last '@', leaving the fallback to consume that '@' and 'aaa'.
+  CheckAllBoundaries("@@@aaa@@@aaaz", {"@@@aaa@@", "@aaa", "z"});
+  CheckAllBoundaries("@@@aaa@@@aaa", {"@@@aaa@@@aaa"});
+}
+
 TEST_F(RegexBranches, OneShotRetainsItsCompleteInput) {
   ASSERT_NO_FATAL_FAILURE(Compile(R"(\s*[\r\n]+|\s+(?!\S)|\s+)"));
   std::string spaces(IREE_TOKENIZER_UTIL_REGEX_REWIND_BUFFER_SIZE * 2, ' ');
-  Check("\n" + spaces, {"\n", spaces}, 0, false);
+  Check("\n" + spaces, {"\n", spaces}, 0);
 }
 
 }  // namespace

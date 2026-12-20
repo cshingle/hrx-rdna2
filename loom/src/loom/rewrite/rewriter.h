@@ -52,6 +52,9 @@ enum loom_rewriter_flag_bits_e {
   LOOM_REWRITER_FLAG_TYPE_CHANGED = 1u << 1,
   // Set when incremental fact recomputation changes a value's facts.
   LOOM_REWRITER_FLAG_FACTS_CHANGED = 1u << 2,
+  // This rewrite may batch transitive user visits behind direct edits. Fact
+  // publication still updates the entire dependency closure.
+  LOOM_REWRITER_FLAG_BATCH_TRANSITIVE_USERS = 1u << 3,
 };
 typedef uint8_t loom_rewriter_flags_t;
 
@@ -131,9 +134,16 @@ struct loom_rewriter_t {
   // Pass arena for scratch allocations (worklist growth, etc.).
   iree_arena_allocator_t* arena;
 
-  // Mutation tracking. Set by any mutation, cleared by the driver
-  // before each pattern invocation.
+  // Changes and user scheduling for the current rewrite. The driver clears
+  // these after fact publication and before the next pattern invocation.
   loom_rewriter_flags_t flags;
+
+  // Central policy for optional SSA display names created during rewrites.
+  loom_rewriter_name_policy_flags_t name_policy;
+
+  // Dialect whose newly built operations wait for the ordinary worklist to
+  // drain. LOOM_DIALECT_UNKNOWN keeps all first visits on the ordinary stack.
+  uint8_t batched_creation_dialect;
 
   // Number of operations finalized by the builder during this rewrite run.
   uint64_t created_op_count;
@@ -155,12 +165,15 @@ struct loom_rewriter_t {
     const loom_op_t* source;
   } operation_creation;
 
-  // Central policy for optional SSA display names created during rewrites.
-  loom_rewriter_name_policy_flags_t name_policy;
-
-  // Active chunk in the LIFO worklist, or NULL when scheduling is disabled.
-  // Entries are deduplicated through LOOM_OP_FLAG_ON_WORKLIST.
+  // Ordinary LIFO work, or NULL when scheduling is disabled. All three
+  // stacks share one membership bit, LOOM_OP_FLAG_ON_WORKLIST.
   loom_rewriter_worklist_chunk_t* worklist_chunk;
+
+  // Lazy stack of first visits that precede batched transitive users.
+  loom_rewriter_worklist_chunk_t* creation_chunk;
+
+  // Lazy stack of transitive users waiting for direct work and new producers.
+  loom_rewriter_worklist_chunk_t* revisit_chunk;
 
   // Borrowed per-value analysis facts. Populated when a pass calls
   // loom_rewriter_enable_analysis. NULL means analysis is disabled.
@@ -385,8 +398,15 @@ iree_status_t loom_rewriter_erase_if_dead(loom_rewriter_t* rewriter,
 iree_status_t loom_rewriter_add_to_worklist(loom_rewriter_t* rewriter,
                                             loom_op_t* op);
 
-// Pops the next op from the worklist. Returns NULL when empty.
-// Clears LOOM_OP_FLAG_ON_WORKLIST on the returned op.
+// Schedules a user according to the change that reached it. A pending op
+// keeps its original position and sees all intervening edits.
+iree_status_t loom_rewriter_revisit_user(
+    loom_rewriter_t* rewriter, loom_op_t* op,
+    loom_rewriter_user_change_flags_t flags);
+
+// Pops an ordinary visit, a batched creation, or a batched transitive user,
+// in that order of priority. Clears membership and skips erased operations.
+// Returns NULL when all work is drained.
 loom_op_t* loom_rewriter_pop(loom_rewriter_t* rewriter);
 
 //===----------------------------------------------------------------------===//

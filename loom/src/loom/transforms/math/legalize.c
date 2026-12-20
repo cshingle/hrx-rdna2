@@ -11,6 +11,7 @@
 #include "iree/base/internal/math.h"
 #include "loom/error/error_catalog.h"
 #include "loom/ir/context.h"
+#include "loom/ir/float_facts.h"
 #include "loom/ir/module.h"
 #include "loom/ir/scalar_type.h"
 #include "loom/ops/combining.h"
@@ -73,7 +74,7 @@ typedef struct loom_math_legalize_options_t {
 typedef struct loom_math_packet_store_t {
   // Next store to partition after pending value substitutions have committed.
   struct loom_math_packet_store_t* next;
-  // Memory consumer of a wide callable operation.
+  // Memory consumer of a wide fixed-packet operation.
   loom_op_t* op;
   // Size of one packet at the authored precision.
   uint16_t packet_bits;
@@ -596,36 +597,21 @@ static bool loom_math_legalize_policy_action_is_known(
   return false;
 }
 
-// Repeated calls can keep entire inputs and earlier results live across
-// clobbers. Let the memory planner see the lane correspondence before
-// outlining whenever at least two full packets can share a loop body.
-static iree_status_t loom_math_select_packet_store(
-    loom_math_legalize_state_t* state, loom_rewriter_t* rewriter, loom_op_t* op,
-    const loom_target_math_query_t* query,
-    const loom_target_math_evaluation_t* evaluation) {
+// Let the memory planner see the original lane correspondence before
+// expanding inline products or emitting calls that clobber live packets.
+static loom_op_t* loom_math_packet_store_root(const loom_module_t* module,
+                                              loom_op_t* op, loom_type_t type,
+                                              uint16_t width) {
   uint32_t count;
-  if (!loom_vector_packet_static_lane_count(query->value_type, &count)) {
-    return iree_ok_status();
+  if (!loom_vector_packet_static_lane_count(type, &count) ||
+      count < 2u * width) {
+    return NULL;
   }
-  const uint32_t width = evaluation->packet_lane_count;
-  if (count < 2u * width) {
-    return iree_ok_status();
-  }
-  const loom_value_t* value =
-      loom_module_value(state->module, loom_op_results(op)[0]);
+  const loom_value_t* value = loom_module_value(module, loom_op_results(op)[0]);
   const loom_use_t* use = loom_value_single_use(value);
-  if (!use || loom_use_user_op(*use)->kind != LOOM_OP_VECTOR_STORE) {
-    return iree_ok_status();
-  }
-  loom_math_packet_store_t* store;
-  IREE_RETURN_IF_ERROR(
-      iree_arena_allocate(rewriter->arena, sizeof(*store), (void**)&store));
-  *store = (loom_math_packet_store_t){
-      .next = *state->packet_stores,
-      .op = loom_use_user_op(*use),
-      .packet_bits = width * loom_scalar_type_bitwidth(query->element_type)};
-  *state->packet_stores = store;
-  return iree_ok_status();
+  return use && loom_use_user_op(*use)->kind == LOOM_OP_VECTOR_STORE
+             ? loom_use_user_op(*use)
+             : NULL;
 }
 
 static iree_status_t loom_math_partition_stores(
@@ -635,7 +621,8 @@ static iree_status_t loom_math_partition_stores(
   for (loom_math_packet_store_t* store = stores; store; store = store->next) {
     bool changed;
     IREE_RETURN_IF_ERROR(loom_vector_packet_partition_computation_store(
-        rewriter, store->op, store->packet_bits, &read_barriers, &changed));
+        rewriter, store->op, store->packet_bits, /*view_regions=*/NULL,
+        &read_barriers, &changed));
     if (changed) {
       IREE_RETURN_IF_ERROR(loom_rewriter_propagate_value_facts(rewriter));
       loom_greedy_rewrite_result_record_change(
@@ -646,9 +633,8 @@ static iree_status_t loom_math_partition_stores(
 }
 
 static iree_status_t loom_math_legalize_build_value(
-    void* user_data, loom_rewriter_t* rewriter, loom_op_t* op,
+    loom_math_legalize_state_t* state, loom_rewriter_t* rewriter, loom_op_t* op,
     loom_value_id_t* out_value) {
-  loom_math_legalize_state_t* state = user_data;
   *out_value = LOOM_VALUE_ID_INVALID;
   if (loom_pass_has_error_diagnostics(state->pass)) {
     return iree_ok_status();
@@ -737,14 +723,28 @@ static iree_status_t loom_math_legalize_build_value(
     return iree_ok_status();
   }
 
+  if (state->packet_stores &&
+      loom_math_evaluation_has_fixed_width(decision.evaluation.kind)) {
+    const uint16_t width = decision.evaluation.packet_lane_count;
+    loom_op_t* root =
+        loom_math_packet_store_root(state->module, op, query.value_type, width);
+    if (root) {
+      loom_math_packet_store_t* store;
+      IREE_RETURN_IF_ERROR(
+          iree_arena_allocate(rewriter->arena, sizeof(*store), (void**)&store));
+      *store = (loom_math_packet_store_t){
+          .next = *state->packet_stores,
+          .op = root,
+          .packet_bits = width * loom_scalar_type_bitwidth(query.element_type)};
+      *state->packet_stores = store;
+      return iree_ok_status();
+    }
+  }
+
   // The module pass publishes the private function once after all workers
   // have selected their short recipes, including roots created by power.
   loom_target_math_source_id_t definition;
   if (loom_math_recipe_source(state->policy, &query, &decision, &definition)) {
-    if (definition == LOOM_TARGET_MATH_SOURCE_PACKET && state->packet_stores) {
-      return loom_math_select_packet_store(state, rewriter, op, &query,
-                                           &decision.evaluation);
-    }
     return iree_ok_status();
   }
   const loom_math_legalize_recipe_context_t context = {
@@ -771,6 +771,15 @@ static iree_status_t loom_math_legalize_build_value(
       rewriter->created_op_count - created_op_count_before,
       /*erased_op_count=*/1));
   return iree_ok_status();
+}
+
+static iree_status_t loom_math_legalize_prepare_value(
+    void* user_data, loom_rewriter_t* rewriter, loom_op_t* op,
+    iree_arena_allocator_t* arena, loom_rewrite_action_t** out_action) {
+  loom_value_id_t value = LOOM_VALUE_ID_INVALID;
+  IREE_RETURN_IF_ERROR(
+      loom_math_legalize_build_value(user_data, rewriter, op, &value));
+  return loom_greedy_prepare_substitution(value, arena, out_action);
 }
 
 static iree_status_t loom_math_target_legalize_arithmetic(
@@ -1120,6 +1129,38 @@ bool loom_math_match_extremum_reduction(
   return !width || count <= width * LOOM_VECTOR_PACKET_STATIC_OP_LIMIT;
 }
 
+loom_op_kind_t loom_math_extremum_bound_op(const loom_rewriter_t* rewriter,
+                                           const loom_op_t* op,
+                                           loom_type_t type,
+                                           loom_combining_kind_t kind) {
+  const bool minimum = loom_combining_kind_is_minimum_float_extremum(kind);
+  const bool vector = loom_type_is_vector(type);
+  for (uint32_t i = 0; i < 2; ++i) {
+    const loom_value_facts_t facts = loom_rewriter_float_element_facts(
+        rewriter, loom_op_const_operands(op)[i], type);
+    // NaN normalization can change the sign bit of the bound.
+    if (!iree_any_bit_set(op->instance_flags, LOOM_SCALAR_FASTMATHFLAGS_NNAN) &&
+        !loom_value_facts_is_not_nan(facts)) {
+      continue;
+    }
+    switch (loom_float_sign_from_facts(loom_type_element_type(type), &facts)) {
+      case LOOM_FLOAT_SIGN_POSITIVE:
+        // Signed order puts negatives below the bound and sorts positives
+        // by magnitude. It also puts -0 below +0.
+        return minimum ? (vector ? LOOM_OP_VECTOR_MINSI : LOOM_OP_SCALAR_MINSI)
+                       : (vector ? LOOM_OP_VECTOR_MAXSI : LOOM_OP_SCALAR_MAXSI);
+      case LOOM_FLOAT_SIGN_NEGATIVE:
+        // Reversed unsigned order puts positives above the bound and sorts
+        // two negatives by decreasing magnitude, again keeping -0 below +0.
+        return minimum ? (vector ? LOOM_OP_VECTOR_MAXUI : LOOM_OP_SCALAR_MAXUI)
+                       : (vector ? LOOM_OP_VECTOR_MINUI : LOOM_OP_SCALAR_MINUI);
+      case LOOM_FLOAT_SIGN_EITHER:
+        break;
+    }
+  }
+  return LOOM_OP_KIND_UNKNOWN;
+}
+
 iree_status_t loom_math_legalize_encoded_extremum(
     const loom_target_legalizer_entry_t* entry,
     loom_target_legalization_context_t* context, loom_op_t* op,
@@ -1135,8 +1176,8 @@ iree_status_t loom_math_legalize_encoded_extremum(
   const uint32_t width = loom_vector_reduce_isa(op)
                              ? loom_math_extremum_packet_width(context, type)
                              : 0;
-  IREE_RETURN_IF_ERROR(
-      loom_math_build_encoded_extremum(builder, op, type, width, &replacement));
+  IREE_RETURN_IF_ERROR(loom_math_build_encoded_extremum(rewriter, op, type,
+                                                        width, &replacement));
   IREE_RETURN_IF_ERROR(loom_rewriter_preserve_result_names_on_new_values(
       rewriter, op, &replacement, 1, checkpoint));
   IREE_RETURN_IF_ERROR(
@@ -1145,9 +1186,9 @@ iree_status_t loom_math_legalize_encoded_extremum(
   return iree_ok_status();
 }
 
-// Only query contracts that could need an FMA rewrite. Targets with native
+// Only query contracts that could need a product rewrite. Targets with native
 // F32 and F64 omit those types even when they need composition for FP8.
-static bool loom_math_matches_composed_fma(
+static bool loom_math_matches_composed_product(
     const loom_target_legalizer_entry_t* entry,
     const loom_target_legalization_context_t* context, const loom_op_t* op) {
   (void)entry;
@@ -1157,7 +1198,7 @@ static bool loom_math_matches_composed_fma(
   }
   // A rejected vector shape can still be partitioned into native packets.
   // Leave it intact through early legalization and boundary projection.
-  if (loom_vector_fmaf_isa(op) &&
+  if (!loom_scalar_fmaf_isa(op) &&
       context->mode == LOOM_TARGET_LEGALIZATION_MODE_EAGER &&
       context->policy != LOOM_TARGET_LEGALIZATION_POLICY_REFERENCE_ONLY) {
     return false;
@@ -1166,16 +1207,21 @@ static bool loom_math_matches_composed_fma(
       loom_module_value_type(context->module, loom_op_const_operands(op)[0]);
   // A constrained target streams wide stores before this expansion. Never
   // replicate the full integer recipe over an unpartitioned wide carrier.
-  if (policy->table->integer_fma_packet_lanes && loom_type_rank(type) == 1 &&
-      loom_type_dim(type, 0) > policy->table->integer_fma_packet_lanes) {
+  const bool multiply = loom_vector_mulf_isa(op);
+  const uint8_t lanes = multiply ? policy->table->integer_product_packet_lanes
+                                 : policy->table->integer_fma_packet_lanes;
+  if (lanes && loom_type_rank(type) == 1 && loom_type_dim(type, 0) > lanes) {
     return false;
+  }
+  if (multiply) {
+    return lanes != 0;
   }
   return loom_scalar_type_set_contains(
       policy->table->integer_fma_types | policy->table->wide_fma_types,
       loom_type_element_type(type));
 }
 
-static iree_status_t loom_math_legalize_fma(
+static iree_status_t loom_math_legalize_product(
     const loom_target_legalizer_entry_t* entry,
     loom_target_legalization_context_t* context, loom_op_t* op,
     loom_target_legalizer_result_t* out_result) {
@@ -1191,46 +1237,33 @@ static iree_status_t loom_math_legalize_fma(
   if (context->contract_query_result->outcome ==
           LOOM_TARGET_CONTRACT_QUERY_UNSUPPORTED &&
       loom_type_rank(type) == 1) {
-    uint64_t lanes = loom_type_dim(type, 0);
+    const uint64_t lanes = loom_type_dim(type, 0);
     const uint8_t scalar_lanes =
-        element == LOOM_SCALAR_TYPE_F32 ? table->scalar_f32_fma_lanes : 0;
-    if (scalar_lanes) {
-      // A sole static extract demands only one scalar product.
-      const loom_use_t* use = loom_value_single_use(
-          loom_module_value(context->module, loom_op_const_results(op)[0]));
-      if (use && loom_vector_extract_isa(loom_use_user_op(*use)) &&
-          loom_vector_extract_indices(loom_use_user_op(*use)).count == 0) {
-        lanes = 1;
-      }
-    }
+        element == LOOM_SCALAR_TYPE_F32 ? table->scalar_f32_product_lanes : 0;
     if (lanes == 1 || lanes <= scalar_lanes) {
       out_result->action = LOOM_TARGET_LEGALIZER_ACTION_NO_COMMENT;
       return iree_ok_status();
     }
-    inactive_lanes = loom_target_math_fma_padding_lanes(table, element, lanes);
+    inactive_lanes =
+        loom_target_math_product_padding_lanes(table, element, lanes);
   }
   loom_builder_set_before(&rewriter->builder, op);
   const loom_value_id_t checkpoint = loom_rewriter_value_checkpoint(rewriter);
-  const bool wide =
-      loom_scalar_type_set_contains(table->wide_fma_types, element);
   loom_math_evaluation_t evaluation = {
       .rewriter = rewriter,
       .value_type = type,
+      .fastmath_flags = loom_math_legalize_fastmath_flags(op->instance_flags),
       .location = op->location,
   };
-  const loom_value_id_t* operands = loom_op_const_operands(op);
-  loom_value_id_t padded[3];
-  if (inactive_lanes) {
-    evaluation.value_type = loom_type_shaped_1d(
-        LOOM_TYPE_VECTOR, element, table->integer_fma_packet_lanes, 0);
-    memcpy(padded, operands, sizeof(padded));
-    IREE_RETURN_IF_ERROR(loom_math_evaluation_pad_packet(
-        &evaluation, inactive_lanes, IREE_ARRAYSIZE(padded), padded));
-    operands = padded;
-  }
   loom_value_id_t result;
+  // The limb arithmetic can itself contain narrower native packets (e.g.
+  // 16-lane multiplies in a 32-lane FMA). Let the component planner claim
+  // those intermediates before the scalar legalizer visits them.
+  if (table->integer_fma_packet_lanes && loom_type_is_vector(type)) {
+    loom_target_legalization_record_component_packet_materialization(context);
+  }
   IREE_RETURN_IF_ERROR(
-      loom_math_build_fma(&evaluation, wide, operands, &result));
+      loom_math_build_product(&evaluation, op, inactive_lanes, &result));
   if (inactive_lanes) {
     const int64_t offset = 0;
     loom_op_t* slice = NULL;
@@ -1252,14 +1285,20 @@ static iree_status_t loom_math_legalize_fma(
 // preferred, including packed BF16.
 static const loom_target_legalizer_rule_t kMathLegalizerRules[] = {
     {
+        .root_kind = LOOM_OP_VECTOR_MULF,
+        .first_operand_element_types = LOOM_SCALAR_TYPE_SET_F32,
+        .match = loom_math_matches_composed_product,
+        .legalize = loom_math_legalize_product,
+    },
+    {
         .root_kind = LOOM_OP_SCALAR_FMAF,
-        .match = loom_math_matches_composed_fma,
-        .legalize = loom_math_legalize_fma,
+        .match = loom_math_matches_composed_product,
+        .legalize = loom_math_legalize_product,
     },
     {
         .root_kind = LOOM_OP_VECTOR_FMAF,
-        .match = loom_math_matches_composed_fma,
-        .legalize = loom_math_legalize_fma,
+        .match = loom_math_matches_composed_product,
+        .legalize = loom_math_legalize_product,
     },
     {
         .root_kind = LOOM_OP_SCALAR_LDEXPF,
@@ -1343,7 +1382,8 @@ static const loom_target_legalizer_rule_t kMathLegalizerRules[] = {
     },
     {
         .root_kind = LOOM_OP_SCALAR_MULF,
-        .first_operand_element_types = LOOM_SCALAR_TYPE_SET_FLOAT_LE16,
+        .first_operand_element_types =
+            LOOM_SCALAR_TYPE_SET_FLOAT_LE16 | LOOM_SCALAR_TYPE_SET_F32,
         .legalize = loom_math_target_legalize_arithmetic,
         .flags = LOOM_TARGET_LEGALIZER_ENTRY_FLAG_REQUIRE_CONTRACT_REJECTION,
     },
@@ -1373,7 +1413,8 @@ static const loom_target_legalizer_rule_t kMathLegalizerRules[] = {
     },
     {
         .root_kind = LOOM_OP_VECTOR_MULF,
-        .first_operand_element_types = LOOM_SCALAR_TYPE_SET_FLOAT_LE16,
+        .first_operand_element_types =
+            LOOM_SCALAR_TYPE_SET_FLOAT_LE16 | LOOM_SCALAR_TYPE_SET_F32,
         .legalize = loom_math_target_legalize_arithmetic,
         .flags = LOOM_TARGET_LEGALIZER_ENTRY_FLAG_REQUIRE_CONTRACT_REJECTION,
     },
@@ -1449,16 +1490,19 @@ iree_status_t loom_math_legalize_function(
     const int64_t previous = result.ops_modified;
     status = loom_greedy_rewrite_values(
         &rewriter, loom_func_like_body(function),
-        loom_math_legalize_build_value, &state, &result);
+        loom_math_legalize_prepare_value, &state, &result);
     state.packet_stores = NULL;
+    if (packet_stores && iree_status_is_ok(status)) {
+      // All pending substitutions have committed. Legalize the narrower
+      // producers in the next sweep, or the original if a read barrier
+      // required the planner to preserve the snapshot.
+      status = loom_math_partition_stores(&rewriter, packet_stores, &result);
+      packet_stores = NULL;
+      continue;
+    }
     if (result.ops_modified == previous) {
       break;
     }
-  }
-  // Stores have no results, so committing value substitutions never erases
-  // the queued roots. Their new producers are visible to the packet planner.
-  if (iree_status_is_ok(status) && packet_stores) {
-    status = loom_math_partition_stores(&rewriter, packet_stores, &result);
   }
   loom_rewriter_deinitialize(&rewriter);
   iree_arena_deinitialize(&scratch);

@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "iree/base/internal/math.h"
+#include "loom/analysis/loop_domain.h"
 #include "loom/analysis/symbolic_congruence.h"
 #include "loom/analysis/symbolic_expr_proof.h"
 #include "loom/ir/attribute.h"
@@ -21,15 +22,26 @@
 #include "loom/ops/kernel/ops.h"
 #include "loom/ops/view/ops.h"
 #include "loom/util/fact_cfg.h"
+#include "loom/util/fact_loop.h"
 
 //===----------------------------------------------------------------------===//
 // Storage
 //===----------------------------------------------------------------------===//
 
-enum loom_view_region_value_state_e {
-  LOOM_VIEW_REGION_VALUE_EMPTY = 0,
-  LOOM_VIEW_REGION_VALUE_VISITING = 1,
-  LOOM_VIEW_REGION_VALUE_READY = 2,
+// Proofs and construction state share a byte with the two access bits.
+enum {
+  LOOM_VIEW_STORAGE_INVARIANT = 1u << 2,
+  // Temporary incoming-payload proof, consumed before type dependencies refine
+  // it.
+  LOOM_VIEW_STORAGE_JOIN_INVARIANT = 1u << 3,
+  // Some use observes more than the root's addressed contents.
+  LOOM_VIEW_STORAGE_OPAQUE_USE = 1u << 4,
+  // This load observes contents unchanged since the analyzed region's entry.
+  LOOM_VIEW_STORAGE_READS_ENTRY_CONTENTS = 1u << 5,
+  // A recursive producer walk is constructing this view's region.
+  LOOM_VIEW_STORAGE_VISITING = 1u << 6,
+  // First argument of an unconditionally entered counted loop body.
+  LOOM_VIEW_STORAGE_COUNTED_ENTRY = 1u << 7,
 };
 
 static loom_value_id_t loom_view_region_source_value(
@@ -51,23 +63,15 @@ static loom_value_id_t loom_view_region_source_value(
   return LOOM_VALUE_ID_INVALID;
 }
 
-static iree_status_t loom_view_region_table_append_region(
-    loom_view_region_table_t* table, const loom_view_region_t* region,
-    loom_view_region_t** out_region) {
-  if (table->region_count >= table->region_capacity) {
-    void* regions = table->regions;
-    IREE_RETURN_IF_ERROR(iree_arena_grow_array(
-        table->expression_context->arena, table->region_count,
-        table->region_count + 1, sizeof(*table->regions),
-        &table->region_capacity, &regions));
-    table->regions = (loom_view_region_t*)regions;
+static iree_status_t loom_view_region_table_reserve(
+    loom_view_region_table_t* table, iree_host_size_t minimum_capacity) {
+  if (minimum_capacity <= table->region_capacity) {
+    return iree_ok_status();
   }
-  loom_view_region_t* stored_region = &table->regions[table->region_count];
-  *stored_region = *region;
-  stored_region->region_id = (loom_view_region_id_t)table->region_count;
-  ++table->region_count;
-  *out_region = stored_region;
-  return iree_ok_status();
+  return iree_arena_grow_array(table->expression_context->arena,
+                               table->region_count, minimum_capacity,
+                               sizeof(*table->regions), &table->region_capacity,
+                               (void**)&table->regions);
 }
 
 iree_status_t loom_view_region_table_initialize(
@@ -85,8 +89,10 @@ iree_status_t loom_view_region_table_initialize(
   const loom_value_fact_table_t* fact_table = expression_context->fact_table;
   for (loom_value_ordinal_t i = 0; i < value_domain->value_count; ++i) {
     const loom_value_id_t value_id = value_domain->value_ids[i];
-    const loom_value_id_t source = loom_view_region_source_value(
-        loom_module_value(value_domain->module, value_id));
+    const loom_value_t* value =
+        loom_module_value(value_domain->module, value_id);
+    out_table->view_count += loom_type_is_view(value->type);
+    const loom_value_id_t source = loom_view_region_source_value(value);
     if (source != LOOM_VALUE_ID_INVALID) {
       loom_value_ordinal_t source_ordinal;
       IREE_RETURN_IF_ERROR(loom_local_value_domain_register_value(
@@ -144,10 +150,6 @@ iree_status_t loom_view_region_table_initialize(
       expression_context->arena, value_count,
       sizeof(*out_table->region_ids_by_value_ordinal),
       (void**)&out_table->region_ids_by_value_ordinal));
-  IREE_RETURN_IF_ERROR(
-      iree_arena_allocate_array(expression_context->arena, value_count,
-                                sizeof(*out_table->states_by_value_ordinal),
-                                (void**)&out_table->states_by_value_ordinal));
   IREE_RETURN_IF_ERROR(iree_arena_allocate_array(
       expression_context->arena, value_count,
       sizeof(*out_table->storage_flags_by_value_ordinal),
@@ -155,8 +157,6 @@ iree_status_t loom_view_region_table_initialize(
   for (iree_host_size_t i = 0; i < value_count; ++i) {
     out_table->region_ids_by_value_ordinal[i] = LOOM_VIEW_REGION_ID_INVALID;
   }
-  memset(out_table->states_by_value_ordinal, 0,
-         value_count * sizeof(*out_table->states_by_value_ordinal));
   memset(out_table->storage_flags_by_value_ordinal, 0,
          value_count * sizeof(*out_table->storage_flags_by_value_ordinal));
   return iree_ok_status();
@@ -812,20 +812,21 @@ static iree_status_t loom_view_region_build_buffer_view(
     loom_view_region_t* out_region) {
   IREE_RETURN_IF_ERROR(loom_view_region_build_default(
       table, value_id, view_type, reference, out_region));
-  out_region->root_value_id = reference.root_value_id;
-  out_region->base_view_value_id = value_id;
   out_region->begin_value_id = loom_buffer_view_byte_offset(op);
+  // The reference already supplies the buffer-relative offset. Only a
+  // nonconstant offset can gain information from a symbolic SSA expansion.
+  if (loom_symbolic_expr_is_constant(&out_region->begin_byte_offset)) {
+    return iree_ok_status();
+  }
   IREE_RETURN_IF_ERROR(loom_symbolic_expr_from_value(
-      table->expression_context, loom_buffer_view_byte_offset(op),
+      table->expression_context, out_region->begin_value_id,
       &out_region->begin_byte_offset));
   loom_view_region_expression_refine_facts(&out_region->begin_byte_offset,
                                            reference.base_byte_offset);
   out_region->base_begin_byte_offset = out_region->begin_byte_offset;
-  loom_symbolic_expr_constant(0, &out_region->projection_byte_offset);
-  IREE_RETURN_IF_ERROR(loom_view_region_expr_add(
-      table, &out_region->begin_byte_offset, &out_region->byte_length,
-      &out_region->end_byte_offset));
-  return iree_ok_status();
+  return loom_view_region_expr_add(table, &out_region->begin_byte_offset,
+                                   &out_region->byte_length,
+                                   &out_region->end_byte_offset);
 }
 
 static iree_status_t loom_view_region_build_subview(
@@ -924,7 +925,7 @@ static iree_status_t loom_view_region_build_for_value(
       loom_view_region_default_reference(
           &table->expression_context->fact_table->context, value_id, view_type);
   loom_value_facts_t facts = loom_view_region_lookup_facts(table, value_id);
-  (void)loom_value_facts_query_view_reference(
+  const bool has_reference = loom_value_facts_query_view_reference(
       &table->expression_context->fact_table->context, facts, &reference);
   reference.root_value_id =
       loom_value_fact_view_reference_resolve_root_value(reference, value_id);
@@ -942,6 +943,12 @@ static iree_status_t loom_view_region_build_for_value(
                                           out_region);
   }
   if (loom_buffer_view_isa(defining_op)) {
+    // The default origin of an opaque view says nothing about a
+    // buffer.view's explicit byte offset.
+    if (!has_reference) {
+      reference.base_byte_offset = loom_view_region_lookup_facts(
+          table, loom_buffer_view_byte_offset(defining_op));
+    }
     return loom_view_region_build_buffer_view(table, value_id, defining_op,
                                               view_type, reference, out_region);
   }
@@ -971,43 +978,31 @@ iree_status_t loom_view_region_table_get(
     return iree_ok_status();
   }
 
-  uint8_t state = table->states_by_value_ordinal[value_ordinal];
-  if (state == LOOM_VIEW_REGION_VALUE_READY) {
-    loom_view_region_id_t region_id =
-        table->region_ids_by_value_ordinal[value_ordinal];
-    if (region_id != LOOM_VIEW_REGION_ID_INVALID &&
-        region_id < table->region_count) {
-      *out_region = &table->regions[region_id];
-    }
+  const loom_view_region_id_t region_id =
+      table->region_ids_by_value_ordinal[value_ordinal];
+  if (region_id != LOOM_VIEW_REGION_ID_INVALID) {
+    *out_region = &table->regions[region_id];
     return iree_ok_status();
   }
-  if (state == LOOM_VIEW_REGION_VALUE_VISITING) {
+  uint8_t* flags = &table->storage_flags_by_value_ordinal[value_ordinal];
+  if (iree_any_bit_set(*flags, LOOM_VIEW_STORAGE_VISITING)) {
     return iree_ok_status();
   }
 
-  table->states_by_value_ordinal[value_ordinal] =
-      LOOM_VIEW_REGION_VALUE_VISITING;
+  *flags |= LOOM_VIEW_STORAGE_VISITING;
   loom_view_region_t region = {0};
   iree_status_t status =
       loom_view_region_build_for_value(table, value_id, &region);
-  if (iree_status_is_ok(status)) {
-    loom_view_region_refresh_precision(&region);
-    loom_view_region_t* stored_region = NULL;
-    status =
-        loom_view_region_table_append_region(table, &region, &stored_region);
-    if (iree_status_is_ok(status)) {
-      table->region_ids_by_value_ordinal[value_ordinal] =
-          stored_region->region_id;
-      table->states_by_value_ordinal[value_ordinal] =
-          LOOM_VIEW_REGION_VALUE_READY;
-      *out_region = stored_region;
-    }
-  }
-  if (!iree_status_is_ok(status)) {
-    table->states_by_value_ordinal[value_ordinal] =
-        LOOM_VIEW_REGION_VALUE_EMPTY;
-  }
-  return status;
+  *flags &= ~LOOM_VIEW_STORAGE_VISITING;
+  IREE_RETURN_IF_ERROR(status);
+  IREE_RETURN_IF_ERROR(
+      loom_view_region_table_reserve(table, table->region_count + 1));
+  loom_view_region_refresh_precision(&region);
+  region.region_id = (loom_view_region_id_t)table->region_count++;
+  table->regions[region.region_id] = region;
+  table->region_ids_by_value_ordinal[value_ordinal] = region.region_id;
+  *out_region = &table->regions[region.region_id];
+  return iree_ok_status();
 }
 
 bool loom_view_region_table_try_lookup(const loom_view_region_table_t* table,
@@ -1022,14 +1017,9 @@ bool loom_view_region_table_try_lookup(const loom_view_region_table_t* table,
   if (value_ordinal == LOOM_VALUE_ORDINAL_INVALID) {
     return false;
   }
-  if (table->states_by_value_ordinal[value_ordinal] !=
-      LOOM_VIEW_REGION_VALUE_READY) {
-    return false;
-  }
   const loom_view_region_id_t region_id =
       table->region_ids_by_value_ordinal[value_ordinal];
-  if (region_id == LOOM_VIEW_REGION_ID_INVALID ||
-      region_id >= table->region_count) {
+  if (region_id == LOOM_VIEW_REGION_ID_INVALID) {
     return false;
   }
   *out_region = &table->regions[region_id];
@@ -1207,19 +1197,6 @@ static void loom_view_region_analyze_interference(
   }
 }
 
-// Access bits share the existing byte with the value's execution
-// correspondence.
-enum {
-  LOOM_VIEW_STORAGE_INVARIANT = 1u << 2,
-  // Temporary incoming-payload proof, consumed before type dependencies refine
-  // it.
-  LOOM_VIEW_STORAGE_JOIN_INVARIANT = 1u << 3,
-  // Some use observes more than the root's addressed contents.
-  LOOM_VIEW_STORAGE_OPAQUE_USE = 1u << 4,
-  // This load observes contents unchanged since the analyzed region's entry.
-  LOOM_VIEW_STORAGE_READS_ENTRY_CONTENTS = 1u << 5,
-};
-
 typedef enum loom_view_region_analysis_phase_e {
   LOOM_VIEW_REGION_ANALYZE_MEMORY,
   LOOM_VIEW_REGION_ANALYZE_STABILITY,
@@ -1252,6 +1229,70 @@ bool loom_view_region_table_root_has_opaque_uses(
   return ordinal == LOOM_VALUE_ORDINAL_INVALID ||
          iree_any_bit_set(table->storage_flags_by_value_ordinal[ordinal],
                           LOOM_VIEW_STORAGE_OPAQUE_USE);
+}
+
+bool loom_view_region_table_block_must_execute(
+    const loom_view_region_table_t* table, const loom_block_t* block) {
+  if (block == loom_region_const_entry_block(table->value_domain->region)) {
+    return true;
+  }
+  if (!block->arg_count) {
+    return false;
+  }
+  const loom_value_ordinal_t ordinal = loom_local_value_domain_ordinal(
+      table->value_domain, loom_block_arg_id(block, 0));
+  return iree_any_bit_set(table->storage_flags_by_value_ordinal[ordinal],
+                          LOOM_VIEW_STORAGE_COUNTED_ENTRY);
+}
+
+// Propagate the enclosing guarantee before visiting children. A store can
+// then query its own block without walking from the store back to the root.
+static iree_status_t loom_view_region_record_counted_entry(
+    loom_view_region_table_t* table, loom_loop_like_t loop) {
+  if (!loom_loop_like_has_counted_range(loop) ||
+      !loom_view_region_table_block_must_execute(table,
+                                                 loop.op->parent_block)) {
+    return iree_ok_status();
+  }
+  loom_symbolic_expr_context_t* context = table->expression_context;
+  const loom_value_fact_table_t* facts = context->fact_table;
+  const loom_loop_domain_t* domain =
+      loom_value_fact_table_lookup_counted_loop_domain(facts, context->module,
+                                                       loom_loop_like_iv(loop));
+  if (!domain) {
+    return iree_ok_status();
+  }
+  const loom_value_facts_t lower =
+      loom_value_fact_table_lookup(facts, domain->lower_bound);
+  const loom_value_facts_t upper =
+      loom_value_fact_table_lookup(facts, domain->upper_bound);
+  const loom_value_facts_t step =
+      loom_value_fact_table_lookup(facts, domain->step);
+  bool nonempty = loom_loop_domain_proven_nonempty(lower, upper, step);
+  if (!loom_value_facts_is_exact(lower) && !loom_value_facts_is_exact(upper) &&
+      loom_value_facts_is_positive(step)) {
+    // A translated range such as [row, row + width) may have overlapping
+    // bound intervals. Retain the two expressions for address projection
+    // even if the intervals already prove that the body executes.
+    loom_symbolic_expr_t expression;
+    IREE_RETURN_IF_ERROR(loom_symbolic_expr_from_value(
+        context, domain->lower_bound, &expression));
+    IREE_RETURN_IF_ERROR(loom_symbolic_expr_from_value(
+        context, domain->upper_bound, &expression));
+    int64_t first, limit;
+    nonempty = nonempty || (loom_symbolic_expr_lookup_relative_bounds(
+                                context, domain->lower_bound,
+                                domain->upper_bound, &first, &limit) &&
+                            first < limit);
+  }
+  if (nonempty) {
+    const loom_value_ordinal_t ordinal = loom_local_value_domain_ordinal(
+        table->value_domain,
+        loom_region_entry_arg_id(loom_loop_like_body(loop), 0));
+    table->storage_flags_by_value_ordinal[ordinal] |=
+        LOOM_VIEW_STORAGE_COUNTED_ENTRY;
+  }
+  return iree_ok_status();
 }
 
 static void loom_view_region_mark_opaque_buffer(
@@ -1510,6 +1551,11 @@ static iree_status_t loom_view_region_table_analyze_op_memory(
     loom_view_prior_write_state_t* prior_writes) {
   if (table->relocation && phase == LOOM_VIEW_REGION_ANALYZE_MEMORY) {
     IREE_RETURN_IF_ERROR(loom_view_region_analyze_relocation(table, op));
+    if (vtable && vtable->loop_like) {
+      IREE_RETURN_IF_ERROR(loom_view_region_record_counted_entry(
+          table, (loom_loop_like_t){.op = (loom_op_t*)op,
+                                    .vtable = vtable->loop_like}));
+    }
   }
   if (!vtable) {
     table->interference_memory_spaces = UINT8_MAX;
@@ -1936,12 +1982,23 @@ static iree_status_t loom_view_region_table_analyze_op_tree(
   if (phase == LOOM_VIEW_REGION_ANALYZE_MEMORY) {
     loom_view_region_classify_entry_read(table, op, vtable, prior_writes);
   }
+  if (op->region_count == 0) {
+    return iree_ok_status();
+  }
+  // At the outermost repetition, a write in any region can precede a read
+  // in any other (e.g. a while body before the next condition). The retained
+  // transitive summaries include fences and unknown effects. Without those
+  // writes, every iteration inherits the same prior writes as the first.
+  const bool regions_repeat = repeated || !vtable || !vtable->region_branch;
+  if (regions_repeat && !repeated && phase == LOOM_VIEW_REGION_ANALYZE_MEMORY &&
+      loom_op_regions_have_write_effects(op)) {
+    loom_view_prior_write_state_make_unknown(prior_writes);
+  }
   loom_region_t* const* regions = loom_op_regions(op);
   for (uint8_t i = 0; i < op->region_count; ++i) {
     if (regions[i]) {
       IREE_RETURN_IF_ERROR(loom_view_region_table_analyze_region(
-          table, regions[i], phase,
-          repeated || !vtable || !vtable->region_branch, prior_writes));
+          table, regions[i], phase, regions_repeat, prior_writes));
     }
   }
   return iree_ok_status();
@@ -1958,10 +2015,8 @@ static iree_status_t loom_view_region_table_analyze_region(
       loom_value_fact_table_lookup_cfg_region(
           table->expression_context->fact_table, region);
   const loom_cfg_graph_t* graph = structure ? &structure->graph : NULL;
-  if (repeated || (!graph && region->block_count > 1)) {
-    // The forward prefix cannot prove what a previous iteration wrote. End
-    // this proof before entering repeated execution, including for subsequent
-    // blocks. Whole-root stability remains available independently.
+  if (!graph && region->block_count > 1) {
+    // Physical block order alone cannot establish the forward prefix.
     loom_view_prior_write_state_make_unknown(prior_writes);
   }
   uint16_t unreachable_index = 0;
@@ -1979,7 +2034,7 @@ static iree_status_t loom_view_region_table_analyze_region(
     const bool block_repeated =
         repeated || (graph && (!graph->blocks[block_index].reachable ||
                                graph->blocks[block_index].component_is_cyclic));
-    if (block_repeated) {
+    if (block_repeated && !repeated) {
       loom_view_prior_write_state_make_unknown(prior_writes);
     }
     const bool join_analyzed =
@@ -2016,6 +2071,10 @@ static iree_status_t loom_view_region_table_analyze_region(
 }
 
 iree_status_t loom_view_region_table_analyze(loom_view_region_table_t* table) {
+  // The full walk visits every local definition. Size its summaries once,
+  // leaving demand-only queries free to construct just the views they use.
+  IREE_RETURN_IF_ERROR(
+      loom_view_region_table_reserve(table, table->view_count));
   loom_view_prior_write_state_t prior_writes = {0};
   IREE_RETURN_IF_ERROR(loom_view_region_table_analyze_region(
       table, table->value_domain->region, LOOM_VIEW_REGION_ANALYZE_MEMORY,
@@ -2153,6 +2212,34 @@ bool loom_view_region_observations_are_nonconflicting(
              left->region->restrict_access, right->region->restrict_access);
 }
 
+// Periodic placement can separate intervals without fixing their order.
+// Overlap requires right.begin - left.begin in [1-right.length, left.length-1].
+static bool loom_view_region_fixed_intervals_are_disjoint(
+    const loom_view_region_table_t* table, const loom_view_region_t* left,
+    const loom_view_region_t* right) {
+  return loom_symbolic_expr_is_constant(&left->byte_length) &&
+         loom_symbolic_expr_is_constant(&right->byte_length) &&
+         left->byte_length.constant > 0 && right->byte_length.constant > 0 &&
+         loom_symbolic_congruence_prove_difference_outside_interval(
+             table->expression_context, &right->begin_byte_offset,
+             &left->begin_byte_offset, 1 - right->byte_length.constant,
+             left->byte_length.constant - 1);
+}
+
+bool loom_view_region_intervals_are_disjoint(
+    const loom_view_region_table_t* table, const loom_view_region_t* left,
+    const loom_view_region_t* right) {
+  if (left->byte_origin_value_id == LOOM_VALUE_ID_INVALID ||
+      left->byte_origin_value_id != right->byte_origin_value_id) {
+    return false;
+  }
+  return left->end_byte_offset.facts.range_hi <=
+             right->begin_byte_offset.facts.range_lo ||
+         right->end_byte_offset.facts.range_hi <=
+             left->begin_byte_offset.facts.range_lo ||
+         loom_view_region_fixed_intervals_are_disjoint(table, left, right);
+}
+
 iree_status_t loom_view_regions_prove_no_overlap(
     loom_view_region_table_t* table, const loom_view_region_t* left_region,
     const loom_view_region_t* right_region, bool* out_no_overlap) {
@@ -2179,22 +2266,9 @@ iree_status_t loom_view_regions_prove_no_overlap(
   IREE_RETURN_IF_ERROR(loom_symbolic_expr_prove_le(
       table->expression_context, &right_region->end_byte_offset,
       &left_region->begin_byte_offset, &proof));
-  if (proof == LOOM_SYMBOLIC_PROOF_TRUE) {
-    *out_no_overlap = true;
-  } else if (loom_symbolic_expr_is_constant(&left_region->byte_length) &&
-             loom_symbolic_expr_is_constant(&right_region->byte_length) &&
-             left_region->byte_length.constant > 0 &&
-             right_region->byte_length.constant > 0) {
-    // Periodic placement can separate intervals without fixing their order:
-    // complementary banks exchange positions on each iteration. Overlap would
-    // require right.begin-left.begin in [1-right.length, left.length-1].
-    *out_no_overlap =
-        loom_symbolic_congruence_prove_difference_outside_interval(
-            table->expression_context, &right_region->begin_byte_offset,
-            &left_region->begin_byte_offset,
-            1 - right_region->byte_length.constant,
-            left_region->byte_length.constant - 1);
-  }
+  *out_no_overlap = proof == LOOM_SYMBOLIC_PROOF_TRUE ||
+                    loom_view_region_fixed_intervals_are_disjoint(
+                        table, left_region, right_region);
   return iree_ok_status();
 }
 

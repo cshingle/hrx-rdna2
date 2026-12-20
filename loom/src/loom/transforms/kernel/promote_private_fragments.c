@@ -35,7 +35,7 @@
   V(statistics_type, loads_promoted, "loads-promoted",                 \
     "Number of private scalar loads replaced with vector.extract.")    \
   V(statistics_type, loads_forwarded, "loads-forwarded",               \
-    "Number of private scalar loads replaced by reaching SSA values.") \
+    "Number of private memory loads replaced by reaching SSA values.") \
   V(statistics_type, noop_stores_erased, "noop-stores-erased",         \
     "Number of private load-store no-op pairs erased.")
 
@@ -47,7 +47,7 @@ static const loom_pass_info_t loom_promote_private_fragments_pass_info_storage =
     {
         .name = IREE_SVL("promote-private-fragments"),
         .description =
-            IREE_SVL("Promote private scalar cells and fragments to SSA."),
+            IREE_SVL("Promote private typed cells and fragments to SSA."),
         .kind = LOOM_PASS_FUNCTION,
         .statistic_layout = &loom_promote_private_fragments_statistics_layout,
 };
@@ -873,11 +873,6 @@ static iree_status_t loom_promote_private_fragments_process_view(
 // Allocation-wide SSA transport
 //===----------------------------------------------------------------------===//
 
-static bool loom_private_storage_transport_selected(
-    const loom_private_storage_transport_t* transport) {
-  return transport->live && transport->cell->allocation->selected;
-}
-
 static iree_host_size_t loom_private_storage_signature_count(
     const loom_private_storage_signature_t* signature) {
   iree_host_size_t count = 0;
@@ -993,6 +988,14 @@ static iree_status_t loom_private_storage_extend_terminator(
     loom_private_storage_signature_t* signature, uint8_t region_index,
     loom_region_t* region, loom_op_t* parent, loom_value_id_t* values,
     uint16_t count) {
+  loom_op_t* source = loom_region_entry_block(region)->last_op;
+  if (source &&
+      !loom_region_descriptor_declares_terminator(
+          loom_region_descriptor(plan->module, region), source->kind)) {
+    // Promoted state travels on a normal edge only. An omitted alternative
+    // has no source yet and needs a new yield carrying the incoming state.
+    return iree_ok_status();
+  }
   uint16_t index = 0;
   for (loom_private_storage_transport_t* t = signature->transports; t;
        t = t->next) {
@@ -1002,8 +1005,6 @@ static iree_status_t loom_private_storage_extend_terminator(
     values[index++] =
         loom_private_storage_replacement(plan, t->outgoing[region_index]);
   }
-  loom_block_t* block = loom_region_entry_block(region);
-  loom_op_t* source = block->last_op;
   loom_op_t* terminator = NULL;
   if (source) {
     IREE_RETURN_IF_ERROR(
@@ -1014,10 +1015,8 @@ static iree_status_t loom_private_storage_extend_terminator(
     return loom_rewriter_erase(rewriter, source);
   }
   loom_builder_enter_region(&rewriter->builder, parent, region);
-  return loom_region_branch_build_region_terminator(
-      &rewriter->builder, plan->module,
-      loom_region_branch_cast(plan->module, parent), region_index, values,
-      count, parent->location, &terminator);
+  return loom_region_build_result_yield(&rewriter->builder, values, count,
+                                        parent->location, &terminator);
 }
 
 static iree_status_t loom_private_storage_rewrite_structured(
@@ -1205,24 +1204,26 @@ static iree_status_t loom_private_storage_rewrite(
   }
   for (loom_private_storage_access_t* a = plan->accesses; a; a = a->next) {
     if (!a->cell || !a->cell->allocation->selected ||
-        !loom_view_load_isa(a->op)) {
+        a->kind != LOOM_MEMORY_ACCESS_OPERATION_LOAD) {
       continue;
     }
     const loom_value_id_t replacement =
         loom_private_storage_replacement(plan, a->value);
-    IREE_RETURN_IF_ERROR(loom_rewriter_replace_all_uses_with(
-        rewriter, loom_view_load_result(a->op), replacement));
+    IREE_RETURN_IF_ERROR(
+        loom_rewriter_replace_all_uses_with(rewriter, a->payload, replacement));
     ++statistics->loads_forwarded;
   }
   // Stores may retain load results until all forwarding is complete.
   for (loom_private_storage_access_t* a = plan->accesses; a; a = a->next) {
     if (a->allocation->write_only ||
-        (a->cell && a->allocation->selected && loom_view_store_isa(a->op))) {
+        (a->cell && a->allocation->selected &&
+         a->kind == LOOM_MEMORY_ACCESS_OPERATION_STORE)) {
       IREE_RETURN_IF_ERROR(loom_rewriter_erase(rewriter, a->op));
     }
   }
   for (loom_private_storage_access_t* a = plan->accesses; a; a = a->next) {
-    if (a->cell && a->cell->allocation->selected && loom_view_load_isa(a->op)) {
+    if (a->cell && a->allocation->selected &&
+        a->kind == LOOM_MEMORY_ACCESS_OPERATION_LOAD) {
       IREE_RETURN_IF_ERROR(loom_rewriter_erase(rewriter, a->op));
     }
   }
@@ -1276,7 +1277,7 @@ iree_status_t loom_promote_private_fragments_run(loom_pass_t* pass,
 
   loom_rewriter_t rewriter;
   loom_rewriter_initialize(&rewriter, module, pass->arena);
-  // Preserve scalar cells before considering a vector snapshot. A dynamic
+  // Promote typed cells before considering a vector snapshot. A dynamic
   // read or an external source may still benefit from the per-view rewrite.
   bool iteration_changed = false;
   iree_status_t status = loom_promote_private_fragments_allocations(

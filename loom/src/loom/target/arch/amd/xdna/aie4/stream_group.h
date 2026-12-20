@@ -66,6 +66,11 @@ typedef struct loom_aie4_stream_index_t {
   loom_xdna_tile_coordinate_t tile;
   // Byte offset of the record on that tile, assigned on admission.
   uint32_t offset;
+  // Physical descriptors per circuit. Repeating both fields of the same
+  // segment uses one descriptor regardless of its number of visits.
+  uint32_t segments;
+  // Maximum records in one packed selection, including every pitched row.
+  uint32_t period;
 } loom_aie4_stream_index_t;
 
 // A stream connects a core to a caller binding or another local ring.
@@ -117,12 +122,28 @@ typedef struct loom_aie4_stream_t {
   uint8_t peer;
 } loom_aie4_stream_t;
 
+// Input progress established while binding the core's channel actions.
+enum {
+  LOOM_AIE4_INPUT_ORDER_UNPROVEN,
+  // Both inputs advance one record and return both credits in each round.
+  LOOM_AIE4_INPUT_ORDER_PAIRED,
+  // Two external inputs, fixed control flow and no links to other cores.
+  LOOM_AIE4_INPUT_ORDER_FIXED,
+};
+
+// An unpaired receiver can bind to one FIFO ordinal or share several
+// senders exclusively with replicas of its own fixed program.
+enum {
+  LOOM_AIE4_MULTICAST_REPLICAS = LOOM_AIE4_FIFO_LIMIT,
+  LOOM_AIE4_MULTICAST_ANY,
+};
+
 typedef struct loom_aie4_progress_t {
   // Next transport step or structural core block.
   iree_host_size_t next;
   // Steps including the run of a core worker.
   iree_host_size_t count;
-  // Completed admissions and credit sites within the current core block.
+  // Completed sites within the core block, or consumers of an index.
   iree_host_size_t within_block;
   // Invocation channel by action ordinal, retained through worker cloning.
   iree_host_size_t* channels;
@@ -136,13 +157,13 @@ typedef struct loom_aie4_progress_t {
   bool reborrows;
   // A core group starts and joins all transfers of this controller strand.
   bool streamed;
-  // Both inputs advance one record and return both credits in each round.
-  bool paired_inputs;
-  // Sole shared sender of an unpaired core, or UINT8_MAX if unconstrained.
+  // Progress proof for the core's inputs, from LOOM_AIE4_INPUT_ORDER_*.
+  uint8_t input_order;
+  // Shared sender ordinal or LOOM_AIE4_MULTICAST_* within the current group.
   uint8_t multicast_source;
   // Number of this core's streams still waiting for an address record.
   uint8_t pending_indices;
-  // Streams of a core, or the one stream awaiting this strand's index.
+  // Linked streams of a core or contiguous endpoints borrowing this index.
   loom_aie4_stream_t* streams;
   // Captured local buffers and views resolved in the same aperture.
   loom_xdna_worker_storage_t captures;
@@ -155,6 +176,21 @@ static inline bool loom_aie4_core_link(const loom_aie4_stream_t* stream) {
 static inline bool loom_aie4_ingress(const loom_aie4_stream_t* stream) {
   return stream->transfer.descriptor ==
          AIE4_ARRAY_DESCRIPTOR_REF_ARRAY_DMA_LOAD;
+}
+
+// Selected rows arrive as one packed period. Only a regular outer window
+// advances the column panel independently of that period.
+static inline uint32_t loom_aie4_stream_period(
+    const loom_aie4_stream_t* stream) {
+  if (stream->index) {
+    return stream->index->period;
+  }
+  return stream->phase->byte_stride ? (uint32_t)stream->phase->period : 1u;
+}
+
+static inline const loom_pipeline_transport_window_t* loom_aie4_column_window(
+    const loom_aie4_stream_t* stream) {
+  return stream->index ? NULL : stream->phase->window;
 }
 
 // Assigns a complete FIFO to this worker and checks an admission site's

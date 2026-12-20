@@ -10,7 +10,6 @@
 #include "iree/base/cpu_data.h"
 #include "iree/base/internal/math.h"
 #include "iree/base/threading/mutex.h"
-#include "iree/base/threading/thread.h"
 #include "iree/hal/driver/amd/gpu/dispatch.h"
 #include "iree/hal/driver/amd/gpu/executable.h"
 #include "iree/hal/driver/amd/gpu/queue/blit.h"
@@ -116,21 +115,19 @@ static void iree_hal_amd_gpu_pm4_wake_shutdown(
   }
 }
 
+static iree_status_t iree_hal_amd_gpu_pm4_check_failure(
+    const iree_hal_amd_gpu_pm4_queue_t* queue);
+
 void iree_hal_amd_gpu_pm4_abandon(iree_hal_amd_gpu_pm4_queue_t* queue,
                                   iree_hal_amd_gpu_pm4_submission_t* submission,
                                   iree_status_t status) {
   iree_hal_amd_gpu_profile_operation_record(
       queue->profile, iree_hal_amd_gpu_pm4_submission_profile(submission),
       false, 0);
-  // A failed dependency is already recorded. Only a new local error is a
-  // driver event. Accepted pieces retain the capture until the final join.
-  if (iree_hal_amd_gpu_retirement_record_failure(&submission->failure_status,
-                                                 status)) {
-    iree_hal_amd_gpu_context_report_status(
-        queue->context, queue->base.queue_family->device,
-        (iree_status_t)iree_atomic_load(&submission->failure_status,
-                                        iree_memory_order_acquire));
-  }
+  iree_hal_amd_gpu_retirement_report_failure(
+      queue->context, queue->base.queue_family->device,
+      &submission->failure_status, iree_hal_amd_gpu_pm4_check_failure(queue),
+      status);
   const bool has_host_owner = submission->has_host_owner;
   submission->has_host_owner = false;
   iree_hal_amd_gpu_pm4_submission_release(submission);
@@ -199,18 +196,10 @@ static void iree_hal_amd_gpu_pm4_trim_storage(
   iree_hal_amd_gpu_signal_cache_trim(queue->context, 1, queue->options.signals);
 }
 
-static iree_status_code_t iree_hal_amd_gpu_pm4_feedback_failure(
-    const iree_hal_amd_gpu_pm4_queue_t* queue) {
-  return queue->options.feedback ? (iree_status_code_t)iree_atomic_load(
-                                       &queue->options.feedback->failure_code,
-                                       iree_memory_order_acquire)
-                                 : IREE_STATUS_OK;
-}
-
 static bool iree_hal_amd_gpu_pm4_has_failed(
     const iree_hal_amd_gpu_pm4_queue_t* queue) {
   return iree_atomic_load(&queue->native_failure, iree_memory_order_acquire) ||
-         iree_hal_amd_gpu_pm4_feedback_failure(queue);
+         iree_hal_amd_gpu_feedback_failure(queue->options.feedback);
 }
 
 static iree_status_t iree_hal_amd_gpu_pm4_check_failure(
@@ -219,43 +208,54 @@ static iree_status_t iree_hal_amd_gpu_pm4_check_failure(
       (amdf_status_t)iree_atomic_load(&queue->native_failure,
                                       iree_memory_order_acquire),
       "PM4 native completion"));
-  iree_status_code_t code = iree_hal_amd_gpu_pm4_feedback_failure(queue);
+  iree_status_code_t code =
+      iree_hal_amd_gpu_feedback_failure(queue->options.feedback);
   return code == IREE_STATUS_OK
              ? iree_ok_status()
              : iree_make_status(code, "GPU sanitizer failure");
 }
 
-iree_status_t iree_hal_amd_gpu_pm4_queue_set_profile(
-    iree_hal_queue_t* base, iree_hal_amd_gpu_profile_t* profile) {
-  iree_hal_amd_gpu_pm4_queue_t* queue = (void*)base;
+static iree_status_t iree_hal_amd_gpu_pm4_configure_profile(
+    iree_hal_amd_gpu_pm4_queue_t* queue, iree_hal_amd_gpu_profile_t* profile) {
+  if (iree_hal_amd_gpu_pm4_queue_is_closed(&queue->base)) {
+    return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
+                            "PM4 queue closed during profiling");
+  }
   IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_profile_register_queue(
       profile, queue->options.queue_ordinal));
-  // Public completion may precede the final host retirement access. Begin/end
-  // already join user work; only this cold session change joins that tail.
-  iree_status_t status = iree_ok_status();
-  while (!iree_hal_amd_gpu_pm4_queue_is_idle(base) &&
-         iree_status_is_ok(status)) {
-    status = iree_hal_amd_gpu_pm4_check_failure(queue);
-    if (iree_status_is_ok(status)) {
-      iree_thread_yield();
-    }
-  }
   const bool enabled = iree_hal_amd_gpu_profile_timestamps_dispatches(profile);
-  if (enabled && !queue->samples && iree_status_is_ok(status)) {
-    status = iree_hal_amd_gpu_byte_storage_pool_allocate(
+  if (enabled && !queue->samples) {
+    IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_byte_storage_pool_allocate(
         queue->context, queue->options.memory,
         (uint64_t)queue->options.retirement_capacity *
             sizeof(iree_hal_amd_gpu_profile_sample_t),
-        queue->host_allocator, &queue->samples);
+        queue->host_allocator, &queue->samples));
   }
-  if (!enabled && iree_status_is_ok(status)) {
+  if (!enabled) {
     iree_hal_amd_gpu_byte_storage_pool_free(
         queue->context, queue->host_allocator, queue->samples);
     queue->samples = NULL;
   }
-  queue->profile = iree_status_is_ok(status) ? profile : NULL;
-  queue->file_executor.profile = queue->profile;
-  return status;
+  queue->profile = profile;
+  queue->file_executor.profile = profile;
+  return iree_ok_status();
+}
+
+bool iree_hal_amd_gpu_pm4_queue_try_set_profile(
+    iree_hal_queue_t* base, iree_hal_amd_gpu_profile_t* profile,
+    iree_status_t* out_status) {
+  iree_hal_amd_gpu_pm4_queue_t* queue = (void*)base;
+  // Trim uses this same publisher to reclaim completed sample generations.
+  if (!iree_hal_amd_gpu_publisher_try_acquire(&queue->publisher)) {
+    return false;
+  }
+  *out_status = iree_hal_amd_gpu_pm4_configure_profile(queue, profile);
+  if (iree_hal_amd_gpu_publisher_handoff(&queue->publisher, NULL)) {
+    iree_hal_amd_gpu_publication_notify(queue->options.publication,
+                                        queue->options.source_ordinal);
+  }
+  iree_hal_amd_gpu_pm4_wake_shutdown(queue);
+  return true;
 }
 
 // A candidate contains only dependencies joined by this native piece. It
@@ -1234,7 +1234,7 @@ static bool iree_hal_amd_gpu_pm4_retire(
   const uint64_t published = (uint64_t)iree_atomic_load(
       &queue->producer.count, iree_memory_order_acquire);
   const iree_status_code_t feedback_failure =
-      iree_hal_amd_gpu_pm4_feedback_failure(queue);
+      iree_hal_amd_gpu_feedback_failure(queue->options.feedback);
   if (feedback_failure != IREE_STATUS_OK &&
       !queue->feedback_failure_delivered) {
     iree_hal_amd_gpu_completion_scope_unlock(scope);
@@ -1277,7 +1277,7 @@ static bool iree_hal_amd_gpu_pm4_retire(
   }
   const uint64_t limit = iree_min(published, position + 64);
   const uint64_t initial = position;
-  bool waiting_for_producer = false;
+  bool waiting_for_source = false;
   for (; position != limit; ++position) {
     const uint64_t slot = position & queue->retirement.capacity_mask;
     const uint64_t native_point =
@@ -1321,16 +1321,27 @@ static bool iree_hal_amd_gpu_pm4_retire(
     iree_status_code_t completion_code = IREE_STATUS_OK;
     if (terminal && !iree_hal_amd_gpu_pm4_submission_retirement_ready(
                         submission, &completion_code)) {
-      waiting_for_producer = true;
+      waiting_for_source = true;
       break;
     }
     if (queue->options.feedback) {
-      // Native retirement makes this dispatch's reports observable. Drain the
-      // ready shared prefix before waking host completion consumers.
-      iree_hal_amd_gpu_completion_scope_lock(scope);
-      iree_hal_amd_gpu_feedback_drain(queue->options.feedback);
+      const bool uses_feedback =
+          terminal &&
+          ((submission->entry.kind == IREE_HAL_AMD_GPU_PM4_ENTRY_DISPATCH &&
+            submission->dispatch.function->launch.uses_feedback) ||
+           (submission->entry.kind == IREE_HAL_AMD_GPU_PM4_ENTRY_EXECUTE &&
+            submission->execute.program->uses_feedback));
+      if (uses_feedback &&
+          !iree_hal_amd_gpu_feedback_retirement_ready(
+              queue->options.feedback, &queue->completed.feedback)) {
+        // The feedback source owns the wake. Reobserving this already
+        // completed generation would spin until the sink returns.
+        waiting_for_source = true;
+        break;
+      }
       if (completion_code == IREE_STATUS_OK) {
-        completion_code = iree_hal_amd_gpu_pm4_feedback_failure(queue);
+        completion_code =
+            iree_hal_amd_gpu_feedback_failure(queue->options.feedback);
       }
     }
     iree_hal_amd_gpu_completion_scope_unlock(scope);
@@ -1436,7 +1447,7 @@ static bool iree_hal_amd_gpu_pm4_retire(
             queue->kernel ? &queue->kernel->wake_required : NULL, out_wait)) {
       return true;
     }
-  } else if (!queue->kernel && !waiting_for_producer && !out_wait->pending) {
+  } else if (!queue->kernel && !waiting_for_source && !out_wait->pending) {
     // Capacity credit prevents record reuse until this consumer advances it.
     out_wait->address =
         &queue->retirement.records[position & queue->retirement.capacity_mask]

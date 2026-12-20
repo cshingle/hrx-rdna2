@@ -1,3 +1,19 @@
+// Each segment uses the same length from SRAM. Word zero is itself a
+// valid source. Omitting the pair would make every segment full-length.
+// RUN: roundtrip
+
+aie4.target<array> @array {device_profile = "amd.xdna.aie4:1x6"}
+
+low.func.def target<amd.xdna.aie4.array>(@array) @lengths() asm {
+  fifo.load.segments 0, 0, 64, 64 {records = 8, period = 4, binding_stride = 64, capacity = 2, tile_stride = 64, free_lock = 0, value_column = 0, value_row = 2, value_offset = 4, value_extent = 512, value_stride = 4, words_offset = 0, words_stride = 0}
+  fifo.store.segments 1, 0, 192, 64 {records = 8, period = 4, binding_stride = 64, capacity = 2, tile_stride = 64, free_lock = 2, value_column = 0, value_row = 2, value_offset = 4, value_extent = 512, value_stride = 4, words_offset = 12, words_stride = 0}
+  fifo.replay.indexed 0, 0, 64, 64 {records = 68, period = 4, binding_stride = 64, capacity = 2, tile_stride = 64, free_lock = 0, value_column = 0, value_row = 2, value_offset = 4, value_extent = 512, via_offset = 256, words_offset = 0}
+  fifo.drain.indexed 1, 0, 192, 64 {records = 4, period = 4, binding_stride = 64, capacity = 2, tile_stride = 64, free_lock = 2, value_column = 0, value_row = 2, value_offset = 8, value_extent = 512, via_offset = 512}
+  return
+}
+
+// ====
+
 // RUN: with-checks emit source-low @initialize target=amd.xdna.aie4:1x6 output=low
 
 // All three occurrences specialize the same branch. Separate tiles see
@@ -38,6 +54,79 @@ pipeline.def<kernel> public retain @initialize() run() {
 // ----
 CHECK: program.run @__pipeline_worker_0, 0, 3 {storage_bytes = 8}
 CHECK: program.run @__pipeline_worker_2, 0, 4 {storage_bytes = 8}
+
+// ====
+
+// RUN: emit source-low @sequence target=amd.xdna.aie4:1x6 output=low
+
+// Successive children can keep the same core image while writing to
+// different external addresses. A different captured value changes the image.
+func.def @stamp(%records: channel<tile<1xi32>>, %value: i32) {
+  %write, %slot = channel.reserve %records : channel<tile<1xi32>> -> (write<tile<1xi32>>, view<1xi32>)
+  view.store %value, %slot[0] : i32, view<1xi32>
+  channel.publish %write : write<tile<1xi32>>
+  func.return
+}
+
+pipeline.def @place(%offset: offset, %value: i32) run(%data: buffer) {
+  %pool = pipeline.memory<workgroup>[0, 2] : pool
+  %origin = index.constant 0 : offset
+  %bytes = index.constant 4 : offset
+  %unit = index.constant 1 : index
+  %storage = buffer.alloca<workgroup> pool(%pool) align(4) %bytes : buffer
+  %slots = buffer.view %storage[%origin] : buffer -> view<1x1xi32>
+  %records = channel.bind<fifo> %slots, %unit : view<1x1xi32>, index -> channel<tile<1xi32>>
+  pipeline.strand workers([0, 2], [1, 1], [1, 1]) {
+    func.call @stamp(%records, %value) : (channel<tile<1xi32>>, i32)
+  }
+  pipeline.strand workers([0, 2], [1, 1], [1, 1]) {
+    %target = buffer.view %data[%offset] : buffer -> view<1xi32>
+    %read, %slot = channel.acquire %records : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)
+    %put = kernel.async.copy %slot to %target {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<1xi32> to view<1xi32> -> kernel.async.token
+    %group = kernel.async.group %put : kernel.async.token -> kernel.async.group
+    kernel.async.wait %group {newer_groups = 0} : kernel.async.group
+    channel.release %read : read<tile<1xi32>>
+  }
+}
+
+pipeline.def<kernel> public retain @sequence() run(%output: buffer) {
+  %data = buffer.assume.alignment %output {minimum_alignment = 4} : buffer
+  %a = index.constant 0 : offset
+  %b = index.constant 4 : offset
+  %c = index.constant 8 : offset
+  %initial = scalar.constant 7 : i32
+  %replacement = scalar.constant 9 : i32
+  pipeline.serial {
+    pipeline.compose @place[%a, %initial](%data) : [offset, i32](buffer)
+    pipeline.compose @place[%b, %initial](%data) : [offset, i32](buffer)
+    pipeline.compose @place[%c, %replacement](%data) : [offset, i32](buffer)
+  }
+}
+
+// ----
+low.func.def target<amd.xdna.aie4.core> @__pipeline_worker_0() asm {
+  %63 = mov.r 7
+  %51 = mov.p 917504
+  store.r.32 %63, %51, 0
+  return
+}
+
+low.func.def target<amd.xdna.aie4.core> @__pipeline_worker_4() asm {
+  %65 = mov.r 9
+  %58 = mov.p 917504
+  store.r.32 %65, %58, 0
+  return
+}
+
+low.func.def public retain target<amd.xdna.aie4.array> abi(array_program) abi_layout({binding_count = 1}) @sequence() asm {
+  program.run @__pipeline_worker_0, 0, 2 {storage_bytes = 4}
+  dma.store 0, 0, 0, 2, 0, 4
+  program.run @__pipeline_worker_0, 0, 2 {storage_bytes = 4}
+  dma.store 0, 4, 0, 2, 0, 4
+  program.run @__pipeline_worker_4, 0, 2 {storage_bytes = 4}
+  dma.store 0, 8, 0, 2, 0, 4
+  return
+}
 
 // ====
 
@@ -82,6 +171,72 @@ pipeline.def<kernel> public @wide_displacement() run(%binding: buffer) {
     channel.release %read : read<tile<1xi64>>
   }
 }
+
+// ====
+
+// RUN: with-checks emit source-low @deliver target=amd.xdna.aie4:1x6 output=low
+
+// Even without a record loop, the controller borrows an address until
+// both receivers finish. Their one shared input has no length field.
+func.def inline @word(%memory: pool) -> (channel<tile<1xi32>>) {
+  %origin = index.constant 0 : offset
+  %bytes = index.constant 4 : offset
+  %capacity = index.constant 1 : index
+  %storage = buffer.alloca<workgroup> pool(%memory) align(4) %bytes : buffer
+  %slot = buffer.view %storage[%origin] : buffer -> view<1x1xi32>
+  %channel = channel.bind<fifo> %slot, %capacity : view<1x1xi32>, index -> channel<tile<1xi32>>
+  func.return %channel : channel<tile<1xi32>>
+}
+
+pipeline.def<kernel> public retain @deliver() run(%input: buffer) {
+  %src = buffer.assume.noalias %input : buffer
+  %bank = buffer.assume.alignment %src {minimum_alignment = 4} : buffer
+  %memory = pipeline.memory<workgroup>[0, 1] : pool
+  %a = pipeline.memory<workgroup>[0, 2] : pool
+  %b = pipeline.memory<workgroup>[0, 3] : pool
+  %address = func.call @word(%a) : (pool) -> (channel<tile<1xi32>>)
+  %relay = func.call @word(%memory) : (pool) -> (channel<tile<1xi32>>)
+  %left = func.call @word(%a) : (pool) -> (channel<tile<1xi32>>)
+  %right = func.call @word(%b) : (pool) -> (channel<tile<1xi32>>)
+  pipeline.strand workers([0, 2], [1, 1], [1, 1]) {
+    %write, %slot = channel.reserve %address : channel<tile<1xi32>> -> (write<tile<1xi32>>, view<1xi32>)
+    %byte = scalar.constant 8 : i32
+    view.store %byte, %slot[0] : i32, view<1xi32>
+    channel.publish %write : write<tile<1xi32>>
+  }
+  pipeline.strand workers([0, 2], [1, 1], [1, 1]) {
+    %borrow, %slot = channel.acquire %address : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)
+    %raw = view.load %slot[0] : view<1xi32> -> i32
+    %byte = scalar.assume %raw [range(%raw, 0, 12), multiple_of(%raw, 4)] : i32
+    %offset = index.cast %byte : i32 to offset
+    %word = buffer.view %bank[%offset] : buffer -> view<1xi32>
+    %write, %target = channel.reserve %relay : channel<tile<1xi32>> -> (write<tile<1xi32>>, view<1xi32>)
+    %copy = kernel.async.copy %word to %target {cache_scope = workgroup, cache_temporal = regular, direction = global_to_workgroup} : view<1xi32> to view<1xi32> -> kernel.async.token
+    %load = kernel.async.group %copy : kernel.async.token -> kernel.async.group
+    kernel.async.wait %load {newer_groups = 0} : kernel.async.group
+    channel.publish %write : write<tile<1xi32>>
+    %read, %payload = channel.acquire %relay : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)
+    %x, %y = channel.fanout %read : read<tile<1xi32>> -> (read<tile<1xi32>>, read<tile<1xi32>>)
+    %wa, %pa = channel.reserve %left : channel<tile<1xi32>> -> (write<tile<1xi32>>, view<1xi32>)
+    %wb, %pb = channel.reserve %right : channel<tile<1xi32>> -> (write<tile<1xi32>>, view<1xi32>)
+    channel.copy %x -> %wa : read<tile<1xi32>>, write<tile<1xi32>>
+    channel.copy %y -> %wb : read<tile<1xi32>>, write<tile<1xi32>>
+    channel.release %borrow : read<tile<1xi32>>
+  }
+  pipeline.strand workers([0, 2], [1, 1], [1, 1]) {
+    %read, %slot = channel.acquire %left : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)
+    channel.release %read : read<tile<1xi32>>
+  }
+  pipeline.strand workers([0, 3], [1, 1], [1, 1]) {
+    %read, %slot = channel.acquire %right : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)
+    channel.release %read : read<tile<1xi32>>
+  }
+}
+
+// ----
+
+CHECK: fifo.load.indexed 0, 0, 4, 4 {records = 1, period = 1, binding_stride = 0, capacity = 1, tile_stride = 4, free_lock = 0, value_column = 0, value_row = 2, value_offset = 0, value_maximum = 12}
+CHECK: fifo.receive 0, 0 {capacity = 1, tile_stride = 4, free_lock = 0}
 
 // ====
 
@@ -415,6 +570,122 @@ CHECK: program.group 7
 
 // ====
 
+// RUN: with-checks emit source-low @windows target=amd.xdna.aie4:1x6 output=low
+
+// Each worker visits two padded windows twice, with a different bias
+// on each visit. Two output drains, three pairs of biases, and one
+// complete source need 10*n+6 records in the 384-record column. At
+// n=38 the fourth worker can still run if all four biases are staged.
+func.def inline @fifo(%memory: pool) -> (channel<tile<2048xi32>>) {
+  %origin = index.constant 0 : offset
+  %size = index.constant 8192 : offset
+  %c1 = index.constant 1 : index
+  %storage = buffer.alloca<workgroup> pool(%memory) align(64) %size : buffer
+  %slots = buffer.view %storage[%origin] : buffer -> view<1x2048xi32>
+  %result = channel.bind<fifo> %slots, %c1 : view<1x2048xi32>, index -> channel<tile<2048xi32>>
+  func.return %result : channel<tile<2048xi32>>
+}
+
+pipeline.def @read(%row: index, %n: index, %count: index) run(%source: buffer, %fifo: channel<tile<2048xi32>>) {
+  pipeline.strand workers([0, %row], [1, 1], [1, 1]) {
+    %c0 = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %c2 = index.constant 2 : index
+    %pitch = index.constant 64 : index
+    %bytes = index.constant 8192 : index
+    scf.for %i = [%c0 to %count step %c1] {
+      %repeat = index.div %i, %n : index
+      %panel = index.rem %repeat, %c2 : index
+      %record = index.rem %i, %n : index
+      %number = index.madd %panel, %pitch, %record : index
+      %address = index.mul %number, %bytes : index
+      %offset = index.cast %address : index to offset
+      %src = buffer.view %source[%offset] : buffer -> view<2048xi32>
+      %w, %dst = channel.reserve %fifo : channel<tile<2048xi32>> -> (write<tile<2048xi32>>, view<2048xi32>)
+      %copy = kernel.async.copy %src to %dst {cache_scope = workgroup, cache_temporal = high_temporal, direction = global_to_workgroup} : view<2048xi32> to view<2048xi32> -> kernel.async.token
+      %loads = kernel.async.group %copy : kernel.async.token -> kernel.async.group
+      kernel.async.wait %loads {newer_groups = 0} : kernel.async.group
+      channel.publish %w : write<tile<2048xi32>>
+    }
+  }
+}
+
+pipeline.def @worker(%row: index, %n: index, %base: index) run(%input: buffer, %bias: buffer, %output: buffer) {
+  %pool = pipeline.memory<workgroup>[0, %row] : pool
+  %a = func.call @fifo(%pool) : (pool) -> (channel<tile<2048xi32>>)
+  %b = func.call @fifo(%pool) : (pool) -> (channel<tile<2048xi32>>)
+  %c = func.call @fifo(%pool) : (pool) -> (channel<tile<2048xi32>>)
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %count = index.mul %n, %c4 : index
+  pipeline.compose @read[%row, %n, %count](%input, %a) : [index, index, index](buffer, channel<tile<2048xi32>>)
+  pipeline.compose @read[%row, %c2, %c2](%bias, %b) : [index, index, index](buffer, channel<tile<2048xi32>>)
+  pipeline.strand workers([0, %row], [1, 1], [1, 1]) {
+    %steps = index.mul %n, %c2 : index
+    scf.for %round = [%c0 to %c2 step %c1] {
+      %p, %offsets = channel.acquire %b : channel<tile<2048xi32>> -> (read<tile<2048xi32>>, view<2048xi32>)
+      %length = index.constant 2048 : index
+      %lanes = index.constant 16 : index
+      scf.for %i = [%c0 to %steps step %c1] {
+        %r, %x = channel.acquire %a : channel<tile<2048xi32>> -> (read<tile<2048xi32>>, view<2048xi32>)
+        %w, %y = channel.reserve %c : channel<tile<2048xi32>> -> (write<tile<2048xi32>>, view<2048xi32>)
+        scf.for %j = [%c0 to %length step %lanes] {
+          %v = vector.load %x[%j] : view<2048xi32> -> vector<16xi32>
+          %value = vector.load %offsets[%j] : view<2048xi32> -> vector<16xi32>
+          %sum = vector.addi %v, %value : vector<16xi32>
+          vector.store %sum, %y[%j] : vector<16xi32>, view<2048xi32>
+        }
+        channel.release %r : read<tile<2048xi32>>
+        channel.publish %w : write<tile<2048xi32>>
+      }
+      channel.release %p : read<tile<2048xi32>>
+    }
+  }
+  pipeline.strand workers([0, %row], [1, 1], [1, 1]) {
+    %stride = index.constant 8192 : index
+    scf.for %i = [%c0 to %count step %c1] {
+      %address = index.madd %i, %stride, %base : index
+      %offset = index.cast %address : index to offset
+      %dst = buffer.view %output[%offset] : buffer -> view<2048xi32>
+      %r, %src = channel.acquire %c : channel<tile<2048xi32>> -> (read<tile<2048xi32>>, view<2048xi32>)
+      %copy = kernel.async.copy %src to %dst {cache_scope = workgroup, cache_temporal = regular, direction = workgroup_to_global} : view<2048xi32> to view<2048xi32> -> kernel.async.token
+      %writes = kernel.async.group %copy : kernel.async.token -> kernel.async.group
+      kernel.async.wait %writes {newer_groups = 0} : kernel.async.group
+      channel.release %r : read<tile<2048xi32>>
+    }
+  }
+}
+
+pipeline.def<kernel> public retain @windows() run(%input: buffer, %bias: buffer, %output: buffer) {
+  %a, %b, %c = buffer.assume.noalias %input, %bias, %output : buffer, buffer, buffer
+  %x, %y, %z = buffer.assume.alignment %a, %b, %c {minimum_alignment = 4} : buffer, buffer, buffer
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %fit = index.constant 37 : index
+  // Each worker owns 4 * 38 records of 8192 bytes in the result.
+  %stride = index.constant 1245184 : index
+  scf.for %group = [%c0 to %c2 step %c1] unroll {
+    %n = index.add %fit, %group : index
+    scf.for %i = [%c0 to %c4 step %c1] unroll {
+      %row = index.add %c2, %i : index
+      %worker = index.madd %group, %c4, %i : index
+      %base = index.mul %worker, %stride : index
+      pipeline.compose @worker[%row, %n, %base](%x, %y, %z) : [index, index, index](buffer, buffer, buffer)
+    }
+  }
+}
+
+// ----
+CHECK-COUNT-2: program.group 4
+CHECK-COUNT-1: fifo.preload 0, *records = 148,*
+CHECK-NOT: fifo.preload 0, *records = 152,*
+
+// ====
+
 // RUN: emit source-low @retained target=amd.xdna.aie4:1x6 output=low
 
 func.def @consume_panels(%panels: channel<tile<2x1024xi32>>) {
@@ -569,9 +840,9 @@ low.func.def public retain target<amd.xdna.aie4.array> abi(array_program) abi_la
 
 // ====
 
-// RUN: emit source-low @crossed target=amd.xdna.aie4:3x6 output=low
+// RUN: with-checks emit source-low @crossed target=amd.xdna.aie4:3x6 output=low
 
-// Two workers drain A then B and B then A. Sharing both senders could
+// Two replicas drain A then B and B then A. Sharing both senders could
 // deadlock when both receivers of the second stream exhaust their credits.
 // Share one and keep the other independent. Reusing a tile starts a new
 // group. These workers take one of each input per round, so even opposite
@@ -621,19 +892,24 @@ pipeline.def<kernel> @forward() run(%input: buffer, %a: channel<tile<16xi32>>, %
   }
 }
 
-pipeline.def<kernel> @two_inputs(%row: index) run(%first: channel<tile<16xi32>>, %second: channel<tile<16xi32>>) {
+func.def @drain_records(%first: channel<tile<16xi32>>, %second: channel<tile<16xi32>>) {
   %c0 = index.constant 0 : index
   %unit = index.constant 1 : index
   %limit = index.constant 128 : index
-  pipeline.strand workers([0, %row], [1, 1], [1, 1]) {
-    scf.for %i = [%c0 to %limit step %unit] {
-      %r, %payload = channel.acquire %first : channel<tile<16xi32>> -> (read<tile<16xi32>>, view<16xi32>)
-      channel.release %r : read<tile<16xi32>>
-    }
-    scf.for %j = [%c0 to %limit step %unit] {
-      %s, %other = channel.acquire %second : channel<tile<16xi32>> -> (read<tile<16xi32>>, view<16xi32>)
-      channel.release %s : read<tile<16xi32>>
-    }
+  scf.for %i = [%c0 to %limit step %unit] {
+    %r, %payload = channel.acquire %first : channel<tile<16xi32>> -> (read<tile<16xi32>>, view<16xi32>)
+    channel.release %r : read<tile<16xi32>>
+  }
+  scf.for %j = [%c0 to %limit step %unit] {
+    %s, %other = channel.acquire %second : channel<tile<16xi32>> -> (read<tile<16xi32>>, view<16xi32>)
+    channel.release %s : read<tile<16xi32>>
+  }
+  func.return
+}
+
+pipeline.def<kernel> @two_inputs(%column: index, %row: index) run(%first: channel<tile<16xi32>>, %second: channel<tile<16xi32>>) {
+  pipeline.strand workers([%column, %row], [1, 1], [1, 1]) {
+    func.call @drain_records(%first, %second) : (channel<tile<16xi32>>, channel<tile<16xi32>>)
   }
 }
 
@@ -651,23 +927,6 @@ pipeline.def<kernel> @paired(%column: index) run(%first: channel<tile<16xi32>>, 
   }
 }
 
-func.def @drain_records(%input: channel<tile<16xi32>>) {
-  %c0 = index.constant 0 : index
-  %unit = index.constant 1 : index
-  %limit = index.constant 128 : index
-  scf.for %i = [%c0 to %limit step %unit] {
-    %r, %payload = channel.acquire %input : channel<tile<16xi32>> -> (read<tile<16xi32>>, view<16xi32>)
-    channel.release %r : read<tile<16xi32>>
-  }
-  func.return
-}
-
-pipeline.def<kernel> @one_input(%column: index, %row: index) run(%input: channel<tile<16xi32>>) {
-  pipeline.strand workers([%column, %row], [1, 1], [1, 1]) {
-    func.call @drain_records(%input) : (channel<tile<16xi32>>)
-  }
-}
-
 pipeline.def<kernel> public retain @crossed() run(%x: buffer, %y: buffer, %z: buffer) {
   %src, %other, %last = buffer.assume.noalias %x, %y, %z : buffer, buffer, buffer
   %a, %b, %c = buffer.assume.alignment %src, %other, %last {minimum_alignment = 4} : buffer, buffer, buffer
@@ -679,21 +938,22 @@ pipeline.def<kernel> public retain @crossed() run(%x: buffer, %y: buffer, %z: bu
   %right = pipeline.memory<workgroup>[0, 3] : pool
   %far = pipeline.memory<workgroup>[2, 2] : pool
   %a0 = func.call @single(%left) : (pool) -> (channel<tile<16xi32>>)
+  %b0 = func.call @single(%left) : (pool) -> (channel<tile<16xi32>>)
+  %b1 = func.call @single(%right) : (pool) -> (channel<tile<16xi32>>)
   %a1 = func.call @single(%right) : (pool) -> (channel<tile<16xi32>>)
   %a2 = func.call @single(%left) : (pool) -> (channel<tile<16xi32>>)
   %a3 = func.call @single(%far) : (pool) -> (channel<tile<16xi32>>)
-  %b0 = func.call @single(%left) : (pool) -> (channel<tile<16xi32>>)
-  %b1 = func.call @single(%right) : (pool) -> (channel<tile<16xi32>>)
   %b2 = func.call @single(%left) : (pool) -> (channel<tile<16xi32>>)
   %b3 = func.call @single(%far) : (pool) -> (channel<tile<16xi32>>)
   pipeline.compose @forward(%a, %a0, %a1, %a2, %a3) : (buffer, channel<tile<16xi32>>, channel<tile<16xi32>>, channel<tile<16xi32>>, channel<tile<16xi32>>)
   pipeline.compose @forward(%b, %b0, %b1, %b2, %b3) : (buffer, channel<tile<16xi32>>, channel<tile<16xi32>>, channel<tile<16xi32>>, channel<tile<16xi32>>)
-  pipeline.compose @two_inputs[%top_row](%a0, %b0) : [index](channel<tile<16xi32>>, channel<tile<16xi32>>)
-  pipeline.compose @two_inputs[%next_row](%b1, %a1) : [index](channel<tile<16xi32>>, channel<tile<16xi32>>)
+  pipeline.compose @two_inputs[%first_column, %top_row](%a0, %b0) : [index, index](channel<tile<16xi32>>, channel<tile<16xi32>>)
+  pipeline.compose @two_inputs[%first_column, %next_row](%b1, %a1) : [index, index](channel<tile<16xi32>>, channel<tile<16xi32>>)
   pipeline.compose @paired[%first_column](%a2, %b2) : [index](channel<tile<16xi32>>, channel<tile<16xi32>>)
   pipeline.compose @paired[%last_column](%b3, %a3) : [index](channel<tile<16xi32>>, channel<tile<16xi32>>)
-  // Both eastbound lanes on row 2 carry the pair. Column 1 must read C
-  // independently there. The other two branches share a prefix on row 4.
+  // Now all replicas drain C then B. Each sender uses one eastbound
+  // lane along row 4 to reach both receivers. The paired workers already
+  // occupy both lanes on row 2, so that core needs independent reads.
   %middle = index.constant 1 : index
   %lower = index.constant 4 : index
   %origin = pipeline.memory<workgroup>[0, 4] : pool
@@ -705,154 +965,25 @@ pipeline.def<kernel> public retain @crossed() run(%x: buffer, %y: buffer, %z: bu
   %c2 = func.call @single(%near) : (pool) -> (channel<tile<16xi32>>)
   %c3 = func.call @single(%end) : (pool) -> (channel<tile<16xi32>>)
   pipeline.compose @forward(%c, %c0, %c1, %c2, %c3) : (buffer, channel<tile<16xi32>>, channel<tile<16xi32>>, channel<tile<16xi32>>, channel<tile<16xi32>>)
-  pipeline.compose @one_input[%first_column, %lower](%c0) : [index, index](channel<tile<16xi32>>)
-  pipeline.compose @one_input[%middle, %top_row](%c1) : [index, index](channel<tile<16xi32>>)
-  pipeline.compose @one_input[%middle, %lower](%c2) : [index, index](channel<tile<16xi32>>)
-  pipeline.compose @one_input[%last_column, %lower](%c3) : [index, index](channel<tile<16xi32>>)
+  %d0 = func.call @single(%origin) : (pool) -> (channel<tile<16xi32>>)
+  %d1 = func.call @single(%busy) : (pool) -> (channel<tile<16xi32>>)
+  %d2 = func.call @single(%near) : (pool) -> (channel<tile<16xi32>>)
+  %d3 = func.call @single(%end) : (pool) -> (channel<tile<16xi32>>)
+  pipeline.compose @forward(%b, %d0, %d1, %d2, %d3) : (buffer, channel<tile<16xi32>>, channel<tile<16xi32>>, channel<tile<16xi32>>, channel<tile<16xi32>>)
+  pipeline.compose @two_inputs[%first_column, %lower](%c0, %d0) : [index, index](channel<tile<16xi32>>, channel<tile<16xi32>>)
+  pipeline.compose @two_inputs[%middle, %top_row](%c1, %d1) : [index, index](channel<tile<16xi32>>, channel<tile<16xi32>>)
+  pipeline.compose @two_inputs[%middle, %lower](%c2, %d2) : [index, index](channel<tile<16xi32>>, channel<tile<16xi32>>)
+  pipeline.compose @two_inputs[%last_column, %lower](%c3, %d3) : [index, index](channel<tile<16xi32>>, channel<tile<16xi32>>)
 }
 
 // ----
-low.func.def inline target<amd.xdna.aie4.core> @__pipeline_worker_4() asm {
-  %771 = mov.r 1
-  %772 = mov.r 0
-  %773 = mov.r 128
-  low.br ^_bb1(%772: reg<aie4.r>)
-^_bb1(%i: reg<aie4.r>):
-  %774 = cmp.slt %i, %773
-  low.cond_br %774, ^_bb2, ^_bb3 : reg<aie4.r>
-^_bb2:
-  %775 = mov.r -1
-  acq %775, 49
-  rel %771, 48
-  %777 = add.r %i, %771
-  low.br ^_bb1(%777: reg<aie4.r>)
-^_bb3:
-  low.br ^_bb4(%772: reg<aie4.r>)
-^_bb4(%j: reg<aie4.r>):
-  %778 = cmp.slt %j, %773
-  low.cond_br %778, ^_bb5, ^_bb6 : reg<aie4.r>
-^_bb5:
-  %779 = mov.r -1
-  acq %779, 51
-  rel %771, 50
-  %781 = add.r %j, %771
-  low.br ^_bb4(%781: reg<aie4.r>)
-^_bb6:
-  return
-}
-
-low.func.def inline target<amd.xdna.aie4.core> @__pipeline_worker_5() asm {
-  %784 = mov.r 1
-  %785 = mov.r 0
-  %786 = mov.r 128
-  low.br ^_bb1(%785: reg<aie4.r>)
-^_bb1(%i: reg<aie4.r>):
-  %787 = cmp.slt %i, %786
-  low.cond_br %787, ^_bb2, ^_bb3 : reg<aie4.r>
-^_bb2:
-  %788 = mov.r -1
-  acq %788, 49
-  rel %784, 48
-  %790 = add.r %i, %784
-  low.br ^_bb1(%790: reg<aie4.r>)
-^_bb3:
-  low.br ^_bb4(%785: reg<aie4.r>)
-^_bb4(%j: reg<aie4.r>):
-  %791 = cmp.slt %j, %786
-  low.cond_br %791, ^_bb5, ^_bb6 : reg<aie4.r>
-^_bb5:
-  %792 = mov.r -1
-  acq %792, 51
-  rel %784, 50
-  %794 = add.r %j, %784
-  low.br ^_bb4(%794: reg<aie4.r>)
-^_bb6:
-  return
-}
-
-low.func.def inline target<amd.xdna.aie4.core> @__pipeline_worker_6() asm {
-  %796 = mov.r 0
-  %797 = mov.r 1
-  %798 = mov.r 128
-  low.br ^_bb1(%796: reg<aie4.r>)
-^_bb1(%i: reg<aie4.r>):
-  %799 = cmp.slt %i, %798
-  low.cond_br %799, ^_bb2, ^_bb3 : reg<aie4.r>
-^_bb2:
-  %800 = mov.r -1
-  acq %800, 49
-  acq %800, 51
-  rel %797, 50
-  rel %797, 48
-  %802 = add.r %i, %797
-  low.br ^_bb1(%802: reg<aie4.r>)
-^_bb3:
-  return
-}
-
-low.func.def inline target<amd.xdna.aie4.core> @__pipeline_worker_7() asm {
-  %804 = mov.r 0
-  %805 = mov.r 1
-  %806 = mov.r 128
-  low.br ^_bb1(%804: reg<aie4.r>)
-^_bb1(%i: reg<aie4.r>):
-  %807 = cmp.slt %i, %806
-  low.cond_br %807, ^_bb2, ^_bb3 : reg<aie4.r>
-^_bb2:
-  %808 = mov.r -1
-  acq %808, 49
-  acq %808, 51
-  rel %805, 50
-  rel %805, 48
-  %810 = add.r %i, %805
-  low.br ^_bb1(%810: reg<aie4.r>)
-^_bb3:
-  return
-}
-
-low.func.def target<amd.xdna.aie4.core> @__pipeline_worker_10() asm {
-  %c0 = mov.r 0
-  %unit = mov.r 1
-  %limit = mov.r 128
-  low.br ^_bb1(%c0: reg<aie4.r>)
-^_bb1(%i: reg<aie4.r>):
-  %815 = cmp.slt %i, %limit
-  low.cond_br %815, ^_bb2, ^_bb3 : reg<aie4.r>
-^_bb2:
-  %816 = mov.r -1
-  acq %816, 49
-  rel %unit, 48
-  %818 = add.r %i, %unit
-  low.br ^_bb1(%818: reg<aie4.r>)
-^_bb3:
-  return
-}
-
-low.func.def public retain target<amd.xdna.aie4.array> abi(array_program) abi_layout({binding_count = 3}) @crossed() asm {
-  program.group 2
-  program.run @__pipeline_worker_4, 0, 2 {storage_bytes = 256}
-  fifo.load 1, 0, 128, 64 {records = 128, period = 128, binding_stride = 64, capacity = 1, tile_stride = 64, free_lock = 2}
-  fifo.load 0, 0, 0, 64 {records = 128, period = 128, binding_stride = 64, capacity = 1, tile_stride = 64, free_lock = 0}
-  program.run @__pipeline_worker_5, 0, 3 {storage_bytes = 128}
-  fifo.load 0, 0, 0, 64 {records = 128, period = 128, binding_stride = 64, capacity = 1, tile_stride = 64, free_lock = 2}
-  fifo.receive 0, 64 {capacity = 1, tile_stride = 64, free_lock = 0}
-  program.group 6
-  program.run @__pipeline_worker_6, 0, 2 {storage_bytes = 256}
-  fifo.load 1, 0, 192, 64 {records = 128, period = 128, binding_stride = 64, capacity = 1, tile_stride = 64, free_lock = 2}
-  fifo.load 0, 0, 64, 64 {records = 128, period = 128, binding_stride = 64, capacity = 1, tile_stride = 64, free_lock = 0}
-  program.run @__pipeline_worker_7, 2, 2 {storage_bytes = 128}
-  fifo.receive 1, 0 {capacity = 1, tile_stride = 64, free_lock = 2}
-  fifo.receive 0, 64 {capacity = 1, tile_stride = 64, free_lock = 0}
-  program.run @__pipeline_worker_10, 0, 4 {storage_bytes = 64}
-  fifo.load 2, 0, 0, 64 {records = 128, period = 128, binding_stride = 64, capacity = 1, tile_stride = 64, free_lock = 0}
-  program.run @__pipeline_worker_10, 1, 2 {storage_bytes = 64}
-  fifo.load 2, 0, 0, 64 {records = 128, period = 128, binding_stride = 64, capacity = 1, tile_stride = 64, free_lock = 0}
-  program.run @__pipeline_worker_10, 1, 4 {storage_bytes = 64}
-  fifo.receive 4, 0 {capacity = 1, tile_stride = 64, free_lock = 0}
-  program.run @__pipeline_worker_10, 2, 4 {storage_bytes = 64}
-  fifo.receive 4, 0 {capacity = 1, tile_stride = 64, free_lock = 0}
-  return
-}
+// Opposite drains share B but still load A. The paired receivers share both.
+CHECK: fifo.load 0, 0, 64, 64 {*free_lock = 2}
+CHECK-COUNT-2: fifo.receive 0, *
+CHECK: fifo.receive 1, 0 {capacity = 1, tile_stride = 64, free_lock = 2}
+// Exactly the two neighbors on row 4 can join both unpaired senders.
+CHECK-COUNT-2: fifo.receive 4, 64 {capacity = 1, tile_stride = 64, free_lock = 2}
+CHECK-COUNT-2: fifo.receive 5, 0 {capacity = 1, tile_stride = 64, free_lock = 0}
 
 // ====
 
@@ -1061,4 +1192,45 @@ low.func.def public retain target<amd.xdna.aie4.array> abi(array_program) abi_la
   program.run @__pipeline_worker_0, 0, 5 {storage_bytes = 8}
   fifo.send 2, 0 {capacity = 1, tile_stride = 8, free_lock = 0}
   return
+}
+
+// ====
+
+// RUN: emit source-low @conditional_input target=amd.xdna.aie4:1x6 output=none
+
+// Two records match the upper bound, but a zero first word skips the
+// second acquire. Every site must have an exact count on return.
+pipeline.def<kernel> public @conditional_input() run(%binding: buffer) {
+  %input = buffer.assume.alignment %binding {minimum_alignment = 4} : buffer
+  %memory = pipeline.memory<workgroup>[0, 2] : pool
+  %origin = index.constant 0 : offset
+  %bytes = index.constant 4 : offset
+  %begin = index.constant 0 : index
+  %unit = index.constant 1 : index
+  %sent = index.constant 2 : index
+  %storage = buffer.alloca<workgroup> pool(%memory) align(4) %bytes : buffer
+  %slot = buffer.view %storage[%origin] : buffer -> view<1x1xi32>
+  %records = channel.bind<fifo> %slot, %unit : view<1x1xi32>, index -> channel<tile<1xi32>>
+  pipeline.strand workers([0, 2], [1, 1], [1, 1]) {
+    %read, %record = channel.acquire %records : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)
+    %count = view.load %record[0] : view<1xi32> -> i32
+    channel.release %read : read<tile<1xi32>>
+    %empty = scalar.constant 0 : i32
+    %more = scalar.cmpi ne, %count, %empty : i32
+    scf.if %more {
+      // ERROR@+1: XDNA/051 {requirement="the same exact number of DMA records and core admissions"}
+      %next, %slot = channel.acquire %records : channel<tile<1xi32>> -> (read<tile<1xi32>>, view<1xi32>)
+      channel.release %next : read<tile<1xi32>>
+    }
+  }
+  pipeline.strand workers([0, 3], [1, 1], [1, 1]) {
+    %src = buffer.view %input[%origin] : buffer -> view<1xi32>
+    scf.for %i = [%begin to %sent step %unit] {
+      %w, %dst = channel.reserve %records : channel<tile<1xi32>> -> (write<tile<1xi32>>, view<1xi32>)
+      %copy = kernel.async.copy %src to %dst {cache_scope = workgroup, cache_temporal = regular, direction = global_to_workgroup} : view<1xi32> to view<1xi32> -> kernel.async.token
+      %reads = kernel.async.group %copy : kernel.async.token -> kernel.async.group
+      kernel.async.wait %reads {newer_groups = 0} : kernel.async.group
+      channel.publish %w : write<tile<1xi32>>
+    }
+  }
 }

@@ -113,9 +113,12 @@ loom_cc_library(
     hdrs = ["sink_single_use_reads.h"],
     deps = [
         "//loom/src/loom/analysis:read_motion",
+        "//loom/src/loom/codegen/low/pipeline:pass_environment",
         "//loom/src/loom/ir",
         "//loom/src/loom/ops:op_defs",
         "//loom/src/loom/pass:types",
+        "//loom/src/loom/target:contract",
+        "//loom/src/loom/target:function_version",
         "//runtime/src/iree/base",
     ],
 )
@@ -231,6 +234,7 @@ loom_cc_library(
     name = "component_packet_legalization",
     srcs = [
         "component_packet_legalization.c",
+        "component_packet_overlap.c",
         "component_packet_rewrite.c",
         "component_packet_rewrite.h",
     ],
@@ -246,6 +250,7 @@ loom_cc_library(
         "//loom/src/loom/target:math_policy",
         "//loom/src/loom/util:fact_table",
         "//runtime/src/iree/base",
+        "//runtime/src/iree/base/internal",
         "//runtime/src/iree/base/internal:arena",
     ],
 )
@@ -307,6 +312,16 @@ loom_cc_library(
     ],
 )
 
+loom_cc_test(
+    name = "packet_plan_test",
+    srcs = ["packet_plan_test.cc"],
+    deps = [
+        ":packet_legalization",
+        "//runtime/src/iree/testing:gtest",
+        "//runtime/src/iree/testing:gtest_main",
+    ],
+)
+
 loom_cc_library(
     name = "reduction_legalization",
     srcs = ["reduction_legalization.c"],
@@ -340,7 +355,6 @@ loom_cc_library(
     deps = [
         ":index_bounds",
         ":packet_legalization",
-        "//loom/src/loom/analysis:motion",
         "//loom/src/loom/ir",
         "//loom/src/loom/ops/index",
         "//loom/src/loom/ops/scf",
@@ -359,7 +373,11 @@ loom_cc_library(
     srcs = [
         "bitwise_legalization.c",
         "bitwise_legalization.h",
+        "block_scaled_legalization.c",
+        "block_scaled_legalization.h",
         "coordinate_legalization.c",
+        "float8_legalization.c",
+        "float8_legalization.h",
         "grouped_packet_legalization.c",
         "integer_arithmetic_legalization.c",
         "integer_arithmetic_legalization.h",
@@ -380,6 +398,7 @@ loom_cc_library(
         ":reduction_legalization",
         ":to_scalar",
         "//loom/src/loom/ir",
+        "//loom/src/loom/ops/encoding",
         "//loom/src/loom/ops/index",
         "//loom/src/loom/ops/kernel",
         "//loom/src/loom/ops/scalar",
@@ -387,6 +406,7 @@ loom_cc_library(
         "//loom/src/loom/ops/vector",
         "//loom/src/loom/rewrite:rewriter",
         "//loom/src/loom/target:legalization",
+        "//loom/src/loom/target:math_policy",
         "//loom/src/loom/util:fact_table",
         "//loom/src/loom/util:numeric_format",
         "//runtime/src/iree/base",

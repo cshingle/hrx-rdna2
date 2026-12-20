@@ -299,10 +299,10 @@ static iree_status_t iree_tokenizer_regex_expand(
 // Compilation Pipeline
 //===----------------------------------------------------------------------===//
 
-iree_status_t iree_tokenizer_regex_compile(
+static iree_status_t iree_tokenizer_regex_compile_tables(
     iree_string_view_t pattern, iree_tokenizer_regex_compile_flags_t flags,
     iree_allocator_t allocator, uint8_t** out_dfa_data,
-    iree_host_size_t* out_dfa_size,
+    iree_host_size_t* out_dfa_size, iree_tokenizer_regex_dfa_t* out_dfa,
     iree_tokenizer_regex_compile_error_t* out_error) {
   IREE_ASSERT_ARGUMENT(out_dfa_data);
   IREE_ASSERT_ARGUMENT(out_dfa_size);
@@ -371,11 +371,11 @@ iree_status_t iree_tokenizer_regex_compile(
     }
   }
 
-  // Only the bytes escape this call. The caller frees them directly through
-  // the same allocator to which the budget forwarded the allocation.
+  // The optional view points into the final allocation. Nothing in the
+  // arena or the budget allocator escapes with it.
   if (iree_status_is_ok(status)) {
-    status = iree_tokenizer_regex_dfa_serialize(&dfa, budget_allocator,
-                                                out_dfa_data, out_dfa_size);
+    status = iree_tokenizer_regex_dfa_serialize(
+        &dfa, budget_allocator, out_dfa_data, out_dfa_size, out_dfa);
     if (!iree_status_is_ok(status)) {
       error.message = "DFA serialization failed";
     }
@@ -396,35 +396,294 @@ iree_status_t iree_tokenizer_regex_compile(
   return status;
 }
 
+iree_status_t iree_tokenizer_regex_compile(
+    iree_string_view_t pattern, iree_tokenizer_regex_compile_flags_t flags,
+    iree_allocator_t allocator, uint8_t** out_dfa_data,
+    iree_host_size_t* out_dfa_size,
+    iree_tokenizer_regex_compile_error_t* out_error) {
+  return iree_tokenizer_regex_compile_tables(pattern, flags, allocator,
+                                             out_dfa_data, out_dfa_size,
+                                             /*out_dfa=*/NULL, out_error);
+}
+
 iree_status_t iree_tokenizer_regex_compile_and_load(
     iree_string_view_t pattern, iree_tokenizer_regex_compile_flags_t flags,
     iree_allocator_t allocator, iree_tokenizer_regex_dfa_t* out_dfa,
     uint8_t** out_dfa_storage,
     iree_tokenizer_regex_compile_error_t* out_error) {
   IREE_ASSERT_ARGUMENT(out_dfa);
-  IREE_ASSERT_ARGUMENT(out_dfa_storage);
-
-  *out_dfa_storage = NULL;
   memset(out_dfa, 0, sizeof(*out_dfa));
+  iree_host_size_t size = 0;
+  return iree_tokenizer_regex_compile_tables(
+      pattern, flags, allocator, out_dfa_storage, &size, out_dfa, out_error);
+}
 
-  // Compile.
-  uint8_t* dfa_data = NULL;
-  iree_host_size_t dfa_size = 0;
-  IREE_RETURN_IF_ERROR(iree_tokenizer_regex_compile(
-      pattern, flags, allocator, &dfa_data, &dfa_size, out_error));
+//===----------------------------------------------------------------------===//
+// Composition of isolated splits
+//===----------------------------------------------------------------------===//
 
-  // Load.
-  iree_status_t status = iree_tokenizer_regex_dfa_load(
-      iree_make_const_byte_span(dfa_data, dfa_size), out_dfa);
-  if (!iree_status_is_ok(status)) {
-    if (out_error) {
-      out_error->message = "DFA loading failed";
+// Each set spans two 64-bit words of ASCII and one of Unicode categories.
+typedef struct iree_tokenizer_regex_alphabet_t {
+  // Consumed or overridden columns, including interior symbols of a match.
+  uint64_t columns[3];
+  // Columns that can take a nonaccepting row into an accepting row.
+  uint64_t accepting[3];
+  // Whether ending a span can change a decision ($ or lookahead).
+  bool conditional;
+} iree_tokenizer_regex_alphabet_t;
+
+static IREE_ATTRIBUTE_COLD bool iree_tokenizer_regex_split_alphabet(
+    const iree_tokenizer_regex_dfa_t* dfa,
+    iree_tokenizer_regex_alphabet_t* alphabet) {
+  const iree_tokenizer_regex_dfa_header_t* header = dfa->header;
+  // Row zero must apply everywhere and be private to the start of a match.
+  // An edge back to it would let one pattern continue in the other.
+  if (header->start_state || header->unanchored_start_state ||
+      (header->flags & IREE_TOKENIZER_UTIL_REGEX_DFA_FLAG_ANCHORED) ||
+      iree_tokenizer_regex_dfa_is_accepting(dfa, 0)) {
+    return false;
+  }
+  memset(alphabet, 0, sizeof(*alphabet));
+  for (uint16_t i = 0; i < header->num_states; ++i) {
+    const iree_tokenizer_regex_dfa_row_t* row = &dfa->rows[i];
+    const bool accepting = iree_tokenizer_regex_dfa_is_accepting(dfa, i);
+    alphabet->conditional |= row->fallback_branch != row->end_branch;
+    for (uint32_t c = 0; c < IREE_TOKENIZER_UTIL_REGEX_COLUMN_COUNT; ++c) {
+      const uint16_t target = row->transitions[c];
+      if (target == 0) {
+        return false;
+      }
+      if (target < IREE_TOKENIZER_UTIL_REGEX_SPAN_END) {
+        const uint64_t bit = UINT64_C(1) << (c % 64);
+        alphabet->columns[c / 64] |= bit;
+        if (!accepting && iree_tokenizer_regex_dfa_is_accepting(dfa, target)) {
+          alphabet->accepting[c / 64] |= bit;
+        }
+      }
     }
-    memset(out_dfa, 0, sizeof(*out_dfa));
-    iree_allocator_free(allocator, dfa_data);
-    return status;
+    if (!dfa->ranges) {
+      continue;
+    }
+    for (uint32_t j = dfa->range_indices[i]; j < dfa->range_indices[i + 1];
+         ++j) {
+      const iree_tokenizer_regex_dfa_range_transition_t* range =
+          &dfa->ranges[j];
+      // Even exclusions override the dense columns of a shared start row.
+      const uint8_t categories =
+          iree_tokenizer_regex_range_categories(range->start, range->end);
+      alphabet->columns[2] |= categories;
+      for (uint32_t c = 0; c < IREE_TOKENIZER_UTIL_REGEX_PSEUDO_COUNT; ++c) {
+        const uint16_t target = range->targets[c];
+        if (target == 0) {
+          return false;
+        }
+        if (!accepting && target < IREE_TOKENIZER_UTIL_REGEX_SPAN_END &&
+            iree_tokenizer_regex_dfa_is_accepting(dfa, target)) {
+          alphabet->accepting[2] |= categories & (1u << c);
+        }
+      }
+    }
+  }
+  return true;
+}
+
+static bool iree_tokenizer_regex_disjoint(const uint64_t a[3],
+                                          const uint64_t b[3]) {
+  return !(a[0] & b[0]) && !(a[1] & b[1]) && !(a[2] & b[2]);
+}
+
+// A match must begin at every occurrence of these columns outside a match.
+// For example, [0-9]{1,3} covers digits, but [0-9]{2,3} leaves single digits
+// in its gaps. Exact intervals can also leave holes in a category.
+static bool iree_tokenizer_regex_covers_alphabet(
+    const iree_tokenizer_regex_dfa_t* dfa, const uint64_t columns[3]) {
+  if (dfa->ranges) {
+    return false;
+  }
+  for (uint32_t c = 0; c < IREE_TOKENIZER_UTIL_REGEX_COLUMN_COUNT; ++c) {
+    if (columns[c / 64] & (UINT64_C(1) << (c % 64))) {
+      const uint16_t target = dfa->rows[0].transitions[c];
+      if (target == IREE_TOKENIZER_UTIL_REGEX_NO_TRANSITION ||
+          !iree_tokenizer_regex_dfa_is_accepting(dfa, target)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// Independent splits with disjoint alphabets commute. Prefer moving a
+// covering split past them so its short matches can bypass a later matcher.
+// Every match of that matcher must enter an accepting row at least once.
+// If this takes a column outside the covered alphabet, it can only split
+// the earlier matcher's gaps. Within those gaps its transitions are intact.
+static iree_host_size_t iree_tokenizer_regex_split_partner(
+    const iree_tokenizer_regex_dfa_t* const* patterns,
+    iree_host_size_t pattern_count) {
+  iree_tokenizer_regex_alphabet_t first;
+  if (pattern_count < 2 ||
+      !iree_tokenizer_regex_split_alphabet(patterns[0], &first) ||
+      first.conditional) {
+    return 0;
+  }
+  const bool covers =
+      iree_tokenizer_regex_covers_alphabet(patterns[0], first.columns);
+  iree_host_size_t partner = 0;
+  for (iree_host_size_t i = 1; i < pattern_count; ++i) {
+    iree_tokenizer_regex_alphabet_t next;
+    if (!iree_tokenizer_regex_split_alphabet(patterns[i], &next)) {
+      break;
+    }
+    if (!next.conditional &&
+        iree_tokenizer_regex_disjoint(first.columns, next.columns)) {
+      partner = 1;
+      if (covers) {
+        continue;
+      }
+    } else if (covers &&
+               iree_tokenizer_regex_disjoint(first.columns, next.accepting)) {
+      partner = i;
+    }
+    break;
+  }
+  return partner;
+}
+
+// The first pattern has priority at a shared start. Stop the second
+// pattern before that same symbol, resolving any lookahead as at EOF.
+// For disjoint patterns all those edges are already dead.
+static void iree_tokenizer_regex_remap_transitions(uint32_t count,
+                                                   const uint16_t* starts,
+                                                   uint32_t offset, bool shared,
+                                                   uint16_t stop,
+                                                   uint16_t* targets) {
+  for (uint32_t i = 0; i < count; ++i) {
+    if (starts[i] != IREE_TOKENIZER_UTIL_REGEX_NO_TRANSITION) {
+      targets[i] = shared ? starts[i] : stop;
+    } else if (targets[i] < IREE_TOKENIZER_UTIL_REGEX_SPAN_END) {
+      targets[i] = (uint16_t)(targets[i] + offset);
+    }
+  }
+}
+
+IREE_ATTRIBUTE_COLD iree_status_t iree_tokenizer_regex_try_combine_isolated(
+    const iree_tokenizer_regex_dfa_t* const* patterns,
+    iree_host_size_t pattern_count, iree_allocator_t allocator,
+    iree_host_size_t* out_partner, iree_tokenizer_regex_dfa_t* out_dfa,
+    uint8_t** out_dfa_storage) {
+  *out_partner = 0;
+  memset(out_dfa, 0, sizeof(*out_dfa));
+  *out_dfa_storage = NULL;
+
+  const iree_host_size_t partner =
+      iree_tokenizer_regex_split_partner(patterns, pattern_count);
+  if (!partner) {
+    return iree_ok_status();
+  }
+  const iree_tokenizer_regex_dfa_t* first = patterns[0];
+  const iree_tokenizer_regex_dfa_t* second = patterns[partner];
+
+  // The combined table needs one start row and both sets of continuations.
+  const uint32_t first_count = first->header->num_states;
+  const uint32_t second_count = second->header->num_states;
+  const uint32_t offset = first_count - 1;
+  const uint32_t count = offset + second_count;
+  if (count > IREE_TOKENIZER_UTIL_REGEX_DFA_MAX_STATES) {
+    return iree_ok_status();
+  }
+  const iree_tokenizer_regex_dfa_flags_t flags =
+      first->header->flags | second->header->flags;
+  const iree_tokenizer_regex_dfa_layout_t layout =
+      iree_tokenizer_regex_dfa_layout((uint16_t)count, flags);
+  const uint32_t first_ranges =
+      first->ranges ? first->range_indices[first_count] : 0;
+  const uint32_t second_ranges =
+      second->ranges ? second->range_indices[second_count] : 0;
+  const uint64_t size =
+      layout.ranges +
+      ((uint64_t)first_ranges + second_ranges) * sizeof(*first->ranges);
+  if (size > IREE_TOKENIZER_REGEX_COMPILE_BYTES) {
+    return iree_ok_status();
   }
 
-  *out_dfa_storage = dfa_data;
+  uint8_t* data = NULL;
+  IREE_RETURN_IF_ERROR(
+      iree_allocator_malloc(allocator, (iree_host_size_t)size, (void**)&data));
+  iree_tokenizer_regex_dfa_header_t* header =
+      (iree_tokenizer_regex_dfa_header_t*)data;
+  *header = *first->header;
+  header->flags = flags;
+  header->num_states = (uint16_t)count;
+  header->num_accepting += second->header->num_accepting;
+  // The first symbol selects one pattern. Its priorities never compete
+  // with the other's, so all branch indices remain local to that pattern.
+  header->num_branches =
+      iree_max(first->header->num_branches, second->header->num_branches);
+  iree_tokenizer_regex_dfa_row_t* rows =
+      (iree_tokenizer_regex_dfa_row_t*)(header + 1);
+  uint32_t* indices = first_ranges || second_ranges
+                          ? (uint32_t*)(data + layout.range_indices)
+                          : NULL;
+  iree_tokenizer_regex_dfa_range_transition_t* ranges =
+      indices
+          ? (iree_tokenizer_regex_dfa_range_transition_t*)(data + layout.ranges)
+          : NULL;
+
+  // Emit each row with its Unicode intervals. Both inputs contribute to
+  // row zero. Only the second pattern's private states change numbers.
+  uint32_t i = 0, j = 0;
+  for (uint32_t state = 0; state < count; ++state) {
+    uint32_t first_end = i, second_end = j;
+    uint16_t stop = IREE_TOKENIZER_UTIL_REGEX_NO_TRANSITION;
+    if (state < first_count) {
+      rows[state] = first->rows[state];
+      if (first_ranges) {
+        first_end = first->range_indices[state + 1];
+      }
+    }
+    if (!state || state >= first_count) {
+      const uint32_t source = state ? state - offset : 0;
+      const iree_tokenizer_regex_dfa_row_t* row = &second->rows[source];
+      rows[state] = *row;
+      if (!state) {
+        rows[0].live_branch =
+            iree_min(first->rows[0].live_branch, row->live_branch);
+      } else if (row->end_branch != row->fallback_branch) {
+        stop = IREE_TOKENIZER_UTIL_REGEX_SPAN_END;
+      }
+      iree_tokenizer_regex_remap_transitions(
+          IREE_TOKENIZER_UTIL_REGEX_COLUMN_COUNT, first->rows[0].transitions,
+          offset, state == 0, stop, rows[state].transitions);
+      if (second_ranges) {
+        second_end = second->range_indices[source + 1];
+      }
+    }
+    // Only disjoint splits can both contribute intervals to the shared
+    // row. For ordered splits the first pattern is dense, so apply its
+    // priority to each exact override from the second as well.
+    while (i < first_end || j < second_end) {
+      iree_tokenizer_regex_dfa_range_transition_t* range = &ranges[i + j];
+      if (j == second_end ||
+          (i < first_end && first->ranges[i].start < second->ranges[j].start)) {
+        *range = first->ranges[i++];
+      } else {
+        *range = second->ranges[j++];
+        iree_tokenizer_regex_remap_transitions(
+            IREE_TOKENIZER_UTIL_REGEX_PSEUDO_COUNT,
+            first->rows[0].transitions + 0x80, offset, state == 0, stop,
+            range->targets);
+      }
+    }
+    if (indices) {
+      indices[state + 1] = i + j;
+    }
+  }
+  *out_dfa = (iree_tokenizer_regex_dfa_t){.header = header,
+                                          .rows = rows,
+                                          .range_indices = indices,
+                                          .ranges = ranges};
+  iree_tokenizer_regex_dfa_prepare(out_dfa);
+  *out_partner = partner;
+  *out_dfa_storage = data;
   return iree_ok_status();
 }

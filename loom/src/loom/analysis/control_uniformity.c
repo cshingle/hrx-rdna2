@@ -8,6 +8,8 @@
 
 #include <string.h>
 
+#include "loom/ir/ancestry.h"
+#include "loom/ir/context.h"
 #include "loom/ops/cfg/ops.h"
 #include "loom/ops/op_defs.h"
 #include "loom/util/cfg_dominance.h"
@@ -196,13 +198,12 @@ static iree_status_t loom_control_uniformity_cfg_region(
   return iree_ok_status();
 }
 
-bool loom_control_uniformity_prove_single_entry(
-    const loom_control_uniformity_info_t* info, const loom_block_t* block,
-    loom_value_fact_uniform_scope_t required_scope,
-    loom_condition_assumption_t* out_condition) {
+bool loom_control_participation_prove_single_entry(
+    const loom_control_participation_t* participation,
+    const loom_block_t* block, loom_condition_assumption_t* out_condition) {
   const loom_value_fact_cfg_region_t* region =
-      loom_value_fact_table_lookup_cfg_region(info->fact_table,
-                                              block->parent_region);
+      loom_value_fact_table_lookup_cfg_region(
+          participation->enclosing.fact_table, block->parent_region);
   if (!region || block->region_index == 0) {
     return false;
   }
@@ -217,8 +218,7 @@ bool loom_control_uniformity_prove_single_entry(
   }
   const loom_cfg_edge_info_t* edge = &graph->edges[incoming.values[0]];
   if (!loom_cfg_cond_br_isa(edge->terminator) ||
-      !loom_control_uniformity_prove_execution(info, edge->terminator,
-                                               required_scope, NULL)) {
+      !loom_control_participation_is_full(participation, edge->terminator)) {
     return false;
   }
   *out_condition = (loom_condition_assumption_t){
@@ -317,9 +317,32 @@ void loom_control_uniformity_info_initialize(
   };
 }
 
-bool loom_control_uniformity_prove_execution(
+bool loom_control_participation_follows_exit(
+    const loom_control_participation_t* participation, const loom_op_t* op) {
+  const loom_control_partial_block_t* blocks = participation->partial_blocks;
+  iree_host_size_t first = 0;
+  iree_host_size_t last = participation->partial_block_count;
+  while (first < last) {
+    const iree_host_size_t middle = first + (last - first) / 2;
+    if ((uintptr_t)blocks[middle].block < (uintptr_t)op->parent_block) {
+      first = middle + 1;
+    } else {
+      last = middle;
+    }
+  }
+  if (first == participation->partial_block_count ||
+      blocks[first].block != op->parent_block) {
+    return false;
+  }
+  // Compare live positions. Local insertion can relabel both operations.
+  const loom_op_t* after = blocks[first].after;
+  return !after || op->block_ordinal > after->block_ordinal;
+}
+
+static bool loom_control_uniformity_prove(
     const loom_control_uniformity_info_t* info, const loom_op_t* op,
     loom_value_fact_uniform_scope_t required_scope,
+    const loom_control_participation_t* participation,
     loom_control_uniformity_failure_t* out_failure) {
   IREE_ASSERT_ARGUMENT(info);
   IREE_ASSERT_ARGUMENT(op);
@@ -334,6 +357,10 @@ bool loom_control_uniformity_prove_execution(
   }
   for (const loom_op_t* current_op = op; current_op;
        current_op = current_op->parent_op) {
+    if (participation &&
+        loom_control_participation_follows_exit(participation, current_op)) {
+      return false;
+    }
     if (!loom_control_uniformity_prove_cfg_block(info, current_op->parent_block,
                                                  required_scope, out_failure)) {
       return false;
@@ -343,24 +370,50 @@ bool loom_control_uniformity_prove_execution(
     if (!ancestor_op) {
       continue;
     }
-    const loom_region_branch_t branch =
-        loom_region_branch_cast(info->module, (loom_op_t*)ancestor_op);
-    if (loom_region_branch_isa(branch) &&
-        !loom_control_uniformity_prove_value(
-            info, ancestor_op, loom_region_branch_selector(branch),
-            LOOM_CONTROL_UNIFORMITY_SOURCE_REGION_SELECTOR, required_scope,
-            out_failure)) {
-      return false;
-    }
-
-    const loom_loop_like_t loop =
-        loom_loop_like_cast(info->module, (loom_op_t*)ancestor_op);
-    if (!loom_loop_like_isa(loop)) {
+    const loom_op_vtable_t* vtable = loom_op_vtable(info->module, ancestor_op);
+    if (!vtable->loop_like) {
+      const uint8_t slot =
+          current_op->parent_block->parent_region->parent_index;
+      loom_value_id_t selector;
+      if (vtable->region_branch) {
+        const loom_region_branch_t branch = {.op = (loom_op_t*)ancestor_op,
+                                             .vtable = vtable->region_branch};
+        selector = loom_region_branch_selector(branch);
+      } else if (vtable->region_descriptors &&
+                 vtable->region_descriptors[0].execution ==
+                     LOOM_REGION_EXECUTION_EXIT) {
+        // A conditional exit names its predicate through the same operand
+        // role as other controlling branches.
+        loom_op_first_operand_with_role(info->module, ancestor_op,
+                                        LOOM_OPERAND_ROLE_CONTROL_CONDITION,
+                                        &selector);
+      } else if (slot && loom_op_vtable_has_ordered_regions(vtable) &&
+                 iree_any_bit_set(
+                     loom_op_vtable_region_descriptor(vtable, slot)->flags,
+                     LOOM_REGION_YIELDS_RESULTS)) {
+        // Entry into a handler depends on which invocations raised, even
+        // when all clauses yield the same uniform value.
+        selector = LOOM_VALUE_ID_INVALID;
+      } else {
+        continue;
+      }
+      if (!loom_control_uniformity_prove_value(
+              info, ancestor_op, selector,
+              LOOM_CONTROL_UNIFORMITY_SOURCE_REGION_SELECTOR, required_scope,
+              out_failure)) {
+        return false;
+      }
       continue;
     }
+    const loom_loop_like_t loop = {.op = (loom_op_t*)ancestor_op,
+                                   .vtable = vtable->loop_like};
     if (!loom_loop_like_has_counted_range(loop)) {
+      const loom_op_t* condition =
+          loom_loop_like_exits(vtable, ancestor_op).condition;
       if (!loom_control_uniformity_prove_value(
-              info, ancestor_op, loom_loop_like_condition(loop),
+              info, ancestor_op,
+              condition ? loom_op_const_operands(condition)[0]
+                        : LOOM_VALUE_ID_INVALID,
               LOOM_CONTROL_UNIFORMITY_SOURCE_LOOP_CONDITION, required_scope,
               out_failure)) {
         return false;
@@ -385,25 +438,20 @@ bool loom_control_uniformity_prove_execution(
   return true;
 }
 
-static uint16_t loom_control_uniformity_branch_region_containing_operation(
-    const loom_control_uniformity_info_t* info, loom_region_branch_t branch,
-    const loom_op_t* operation) {
-  const loom_op_t* child = operation;
-  while (child && child->parent_op != branch.op) {
-    child = child->parent_op;
-  }
-  if (!child || !child->parent_block) {
-    return UINT16_MAX;
-  }
-  const loom_region_t* child_region = child->parent_block->parent_region;
-  for (uint16_t region_index = 0; region_index < branch.op->region_count;
-       ++region_index) {
-    if (loom_region_branch_region(info->module, branch,
-                                  (uint8_t)region_index) == child_region) {
-      return region_index;
-    }
-  }
-  return UINT16_MAX;
+bool loom_control_uniformity_prove_enclosing(
+    const loom_control_uniformity_info_t* info, const loom_op_t* op,
+    loom_value_fact_uniform_scope_t required_scope,
+    loom_control_uniformity_failure_t* out_failure) {
+  return loom_control_uniformity_prove(info, op, required_scope, NULL,
+                                       out_failure);
+}
+
+bool loom_control_participation_is_full(
+    const loom_control_participation_t* participation, const loom_op_t* op) {
+  return participation &&
+         loom_control_uniformity_prove(
+             &participation->enclosing, op, participation->scope,
+             participation->partial_block_count ? participation : NULL, NULL);
 }
 
 // Returns true when |operation| itself or an enclosing control scope may
@@ -456,18 +504,16 @@ static bool loom_control_uniformity_prove_region_branch_exclusion(
 
     bool all_contained = true;
     for (iree_host_size_t i = 0; i < lhs_op_count && all_contained; ++i) {
-      const uint16_t lhs_region =
-          loom_control_uniformity_branch_region_containing_operation(
-              info, branch, lhs_ops[i]);
-      if (lhs_region == UINT16_MAX) {
+      const uint8_t lhs_region =
+          loom_op_region_index_for_block(branch.op, lhs_ops[i]->parent_block);
+      if (lhs_region == LOOM_REGION_INDEX_NONE) {
         all_contained = false;
         break;
       }
       for (iree_host_size_t j = 0; j < rhs_op_count; ++j) {
-        const uint16_t rhs_region =
-            loom_control_uniformity_branch_region_containing_operation(
-                info, branch, rhs_ops[j]);
-        if (rhs_region == UINT16_MAX || rhs_region == lhs_region) {
+        const uint8_t rhs_region =
+            loom_op_region_index_for_block(branch.op, rhs_ops[j]->parent_block);
+        if (rhs_region == LOOM_REGION_INDEX_NONE || rhs_region == lhs_region) {
           all_contained = false;
           break;
         }

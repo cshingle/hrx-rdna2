@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 // Fuzz target for Unicode utilities: UTF-8 decoding/validation, category
-// classification, case folding, and composition. Includes invariant assertions
+// classification, and case mapping. Includes invariant assertions
 // that crash on consistency violations.
 //
 // See https://iree.dev/developers/debugging/fuzzing/ for build and run info.
@@ -24,9 +24,44 @@
     }                          \
   } while (0)
 
+// Check one interval against point lookups, with at most 256 scalars per
+// input. Include boundaries and the hole in the scalar domain.
+static void CheckCategoryInterval(uint32_t key) {
+  const uint32_t first = (key >> 8) % (IREE_UNICODE_MAX_CODEPOINT + 1);
+  const uint32_t last = first + (key & 0xFF);
+  uint32_t expected = 0;
+  for (uint32_t c = first; c <= last; ++c) {
+    if (c >= 0x80 && c <= IREE_UNICODE_MAX_CODEPOINT &&
+        (c < 0xD800 || c > 0xDFFF)) {
+      expected |= iree_unicode_category(c);
+    }
+  }
+  expected &= ~IREE_UNICODE_CATEGORY_MARK_NONSPACING;
+  FUZZ_ASSERT(iree_unicode_non_ascii_categories(first, last) == expected);
+}
+
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   iree_string_view_t input =
       iree_make_string_view(reinterpret_cast<const char*>(data), size);
+
+  // Normalization needs the exact end of the run, even on malformed input.
+  size_t ascii_size = 0;
+  while (ascii_size < size && data[ascii_size] < 0x80) {
+    ++ascii_size;
+  }
+  FUZZ_ASSERT(iree_unicode_ascii_prefix_length(input.data, size) == ascii_size);
+  if (size >= 2) {
+    uint8_t a = data[size - 2] & 0x7F;
+    uint8_t b = data[size - 1] & 0x7F;
+    uint8_t first = iree_min(a, b);
+    uint8_t last = iree_max(a, b);
+    size_t end = 0;
+    while (end < size && data[end] >= first && data[end] <= last) {
+      ++end;
+    }
+    FUZZ_ASSERT(iree_unicode_ascii_range_prefix_length(input.data, size, first,
+                                                       last) == end);
+  }
 
   // Test UTF-8 validation and counting.
   const bool valid_utf8 = iree_unicode_utf8_validate(input);
@@ -63,12 +98,6 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     (void)iree_unicode_to_lower(codepoint, lower_out);
     (void)iree_unicode_to_upper(codepoint, upper_out);
 
-    // NFD decomposition.
-    (void)iree_unicode_nfd_base(codepoint);
-
-    // Canonical Combining Class.
-    (void)iree_unicode_ccc(codepoint);
-
     // Malformed bytes decode to U+FFFD. Only valid input roundtrips exactly.
     char encoded[IREE_UNICODE_UTF8_MAX_BYTE_LENGTH];
     int length = iree_unicode_utf8_encode(codepoint, encoded);
@@ -85,63 +114,38 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   //===--------------------------------------------------------------------===//
   // Interpret every 4 bytes as a raw uint32_t codepoint to test the full
   // codepoint space including invalid ranges (>0x10FFFF, surrogates).
-  // This exercises table lookup binary search with boundary values.
   for (size_t i = 0; i + 4 <= size; i += 4) {
     uint32_t codepoint = (static_cast<uint32_t>(data[i]) << 24) |
                          (static_cast<uint32_t>(data[i + 1]) << 16) |
                          (static_cast<uint32_t>(data[i + 2]) << 8) |
                          static_cast<uint32_t>(data[i + 3]);
+    if (i == 0) {
+      CheckCategoryInterval(codepoint);
+    }
 
-    // Test all classification functions on arbitrary codepoint values.
-    iree_unicode_category_t category = iree_unicode_category(codepoint);
-    bool is_letter = iree_unicode_is_letter(codepoint);
-    bool is_mark = iree_unicode_is_mark(codepoint);
-    bool is_number = iree_unicode_is_number(codepoint);
-    bool is_decimal = iree_unicode_is_decimal(codepoint);
-    bool is_digit = iree_unicode_is_digit(codepoint);
-    bool is_punctuation = iree_unicode_is_punctuation(codepoint);
-    bool is_symbol = iree_unicode_is_symbol(codepoint);
-    bool is_separator = iree_unicode_is_separator(codepoint);
-    bool is_other = iree_unicode_is_other(codepoint);
-    (void)iree_unicode_is_whitespace(codepoint);
+    // Exactly one major category applies, even for invalid codepoints.
+    // A historical nonspacing mark also belongs to the major Mark category.
+    const uint32_t category = iree_unicode_category(codepoint);
+    const uint32_t major = category & ~IREE_UNICODE_CATEGORY_MARK_NONSPACING;
+    FUZZ_ASSERT(major != 0 && (major & (major - 1)) == 0);
+    FUZZ_ASSERT(category == major || major == IREE_UNICODE_CATEGORY_MARK);
+    FUZZ_ASSERT(iree_unicode_is_whitespace(codepoint) ==
+                (major == IREE_UNICODE_CATEGORY_SEPARATOR ||
+                 (codepoint >= '\t' && codepoint <= '\r') ||
+                 codepoint == 0x85));
+    const bool digit = iree_unicode_is_digit(codepoint);
+    FUZZ_ASSERT(!iree_unicode_is_decimal(codepoint) || digit);
+    FUZZ_ASSERT(!digit || major == IREE_UNICODE_CATEGORY_NUMBER);
     (void)iree_unicode_is_control(codepoint);
     (void)iree_unicode_is_hiragana(codepoint);
     (void)iree_unicode_is_katakana(codepoint);
     (void)iree_unicode_is_hangul(codepoint);
 
-    // Invariant: category classification consistency.
-    // If is_X returns true, the corresponding category bit must be set.
-    if (is_letter) {
-      FUZZ_ASSERT((category & IREE_UNICODE_CATEGORY_LETTER) != 0);
-    }
-    if (is_mark) {
-      FUZZ_ASSERT((category & IREE_UNICODE_CATEGORY_MARK) != 0);
-    }
-    if (is_number) {
-      FUZZ_ASSERT((category & IREE_UNICODE_CATEGORY_NUMBER) != 0);
-    }
-    FUZZ_ASSERT(!is_decimal || is_digit);
-    FUZZ_ASSERT(!is_digit || is_number);
-    if (is_punctuation) {
-      FUZZ_ASSERT((category & IREE_UNICODE_CATEGORY_PUNCTUATION) != 0);
-    }
-    if (is_symbol) {
-      FUZZ_ASSERT((category & IREE_UNICODE_CATEGORY_SYMBOL) != 0);
-    }
-    if (is_separator) {
-      FUZZ_ASSERT((category & IREE_UNICODE_CATEGORY_SEPARATOR) != 0);
-    }
-    if (is_other) {
-      FUZZ_ASSERT((category & IREE_UNICODE_CATEGORY_OTHER) != 0);
-    }
-
-    // Test case mapping and NFD.
+    // Test case mapping.
     uint32_t lower_out[2];
     iree_host_size_t lower_count = iree_unicode_to_lower(codepoint, lower_out);
     uint32_t upper_out[3];
     iree_host_size_t upper_count = iree_unicode_to_upper(codepoint, upper_out);
-    uint32_t nfd = iree_unicode_nfd_base(codepoint);
-    (void)iree_unicode_ccc(codepoint);
 
     // Invariant: case mapping idempotency.
     // Applying the same case operation twice should yield the same result.
@@ -160,20 +164,6 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
       FUZZ_ASSERT(upper2_count == 1);
       FUZZ_ASSERT(upper2_out[0] == upper_out[i]);
     }
-
-    // Note: NFD decomposition may be multi-level (e.g., ẳ → ạ → a), so
-    // nfd_base is NOT necessarily idempotent. Instead, verify it converges
-    // to a fixed point within a reasonable number of steps.
-    uint32_t nfd_current = nfd;
-    for (int depth = 0; depth < 10; ++depth) {
-      uint32_t nfd_next = iree_unicode_nfd_base(nfd_current);
-      if (nfd_next == nfd_current) {
-        break;  // Reached fixed point.
-      }
-      nfd_current = nfd_next;
-    }
-    // After at most 10 iterations, we must have reached a fixed point.
-    FUZZ_ASSERT(iree_unicode_nfd_base(nfd_current) == nfd_current);
 
     // Invariant: encode/decode roundtrip for valid codepoints.
     int encoded_length = iree_unicode_utf8_encoded_length(codepoint);
@@ -195,49 +185,6 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
       FUZZ_ASSERT(decode_position ==
                   static_cast<iree_host_size_t>(actual_length));
     }
-  }
-
-  //===--------------------------------------------------------------------===//
-  // Composition testing with status verification
-  //===--------------------------------------------------------------------===//
-  // Test composition on valid UTF-8 sequences, verifying status codes.
-  if (valid_utf8) {
-    // Allocate output buffer (composition can only shrink).
-    char* compose_buffer = new char[size + 1];
-    iree_host_size_t out_length = 0;
-    iree_status_t status =
-        iree_unicode_compose(input, size + 1, compose_buffer, &out_length);
-    iree_status_code_t status_code = iree_status_consume_code(status);
-
-    // Status must be OK or RESOURCE_EXHAUSTED (for very long combining seqs).
-    // Any other status indicates a bug in the compose function.
-    FUZZ_ASSERT(status_code == IREE_STATUS_OK ||
-                status_code == IREE_STATUS_RESOURCE_EXHAUSTED);
-
-    if (status_code == IREE_STATUS_OK) {
-      // Invariant: output length must not exceed input length.
-      // Composition can only shrink (combining base + mark -> precomposed).
-      FUZZ_ASSERT(out_length <= input.size);
-
-      // The output should also be valid UTF-8.
-      iree_string_view_t output =
-          iree_make_string_view(compose_buffer, out_length);
-      FUZZ_ASSERT(iree_unicode_utf8_validate(output));
-    }
-    delete[] compose_buffer;
-  }
-
-  // Test pairwise composition with interpreted codepoints.
-  if (size >= 8) {
-    uint32_t base = (static_cast<uint32_t>(data[0]) << 24) |
-                    (static_cast<uint32_t>(data[1]) << 16) |
-                    (static_cast<uint32_t>(data[2]) << 8) |
-                    static_cast<uint32_t>(data[3]);
-    uint32_t combining = (static_cast<uint32_t>(data[4]) << 24) |
-                         (static_cast<uint32_t>(data[5]) << 16) |
-                         (static_cast<uint32_t>(data[6]) << 8) |
-                         static_cast<uint32_t>(data[7]);
-    (void)iree_unicode_compose_pair(base, combining);
   }
 
   return 0;

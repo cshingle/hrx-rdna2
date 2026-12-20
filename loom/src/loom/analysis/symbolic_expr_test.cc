@@ -776,6 +776,43 @@ TEST_F(SymbolicExprTest, ExpandsIndexMaddWithConstantMultiplier) {
   EXPECT_EQ(expression.terms[1].value_id, column);
 }
 
+TEST_F(SymbolicExprTest, RelativeBoundsRequireTheSameScaledValue) {
+  const auto row = DefineIndexValue();
+  const auto column = DefineIndexValue();
+  auto bound = [&](loom_value_id_t index, int64_t stride, int64_t offset) {
+    const auto scale = loom_index_constant_result(BuildIndexConstant(stride));
+    const auto bias = loom_index_constant_result(BuildIndexConstant(offset));
+    loom_op_t* op = nullptr;
+    IREE_CHECK_OK(loom_index_madd_build(&builder_, index, scale, bias,
+                                        LOOM_LOCATION_UNKNOWN, &op));
+    return loom_index_madd_result(op);
+  };
+  const auto first = bound(row, -4, 12);
+  const auto limit = bound(row, -4, 16);
+  const auto widening = bound(row, -3, 16);
+  const auto independent = bound(column, -4, 16);
+  for (const auto value : {first, limit, widening, independent}) {
+    loom_symbolic_expr_t expression;
+    IREE_ASSERT_OK(loom_symbolic_expr_from_value(&expression_context_, value,
+                                                 &expression));
+  }
+  int64_t lower, upper;
+  auto origin = [&](loom_value_id_t end) {
+    return loom_symbolic_expr_lookup_relative_bounds(
+        &expression_context_, first, end, &lower, &upper);
+  };
+  const auto* term = origin(limit);
+  ASSERT_NE(term, nullptr);
+  EXPECT_EQ(term->value_id, row);
+  EXPECT_EQ(term->coefficient, -4);
+  EXPECT_EQ(lower, 12);
+  EXPECT_EQ(upper, 16);
+  EXPECT_EQ(origin(widening), nullptr);
+  EXPECT_EQ(origin(independent), nullptr);
+  loom_symbolic_expr_context_reset(&expression_context_);
+  EXPECT_EQ(origin(limit), nullptr);
+}
+
 TEST_F(SymbolicExprTest, ReadySummaryRetainsConstantFreeMaterialization) {
   loom_value_id_t row = DefineIndexValue();
   loom_value_id_t column = DefineIndexValue();
@@ -1137,11 +1174,11 @@ TEST_F(SymbolicExprTest, IndexDigitsRetainNumericProofWithoutChangingTerms) {
     // Divisor and modulus in the expected numeric function.
     loom_symbolic_projection_t expected;
   } cases[] = {
-      {loom_index_div_build, 8, {input, 1, 0, 8, 0}},
-      {loom_index_shrui_build, 3, {input, 1, 0, 8, 0}},
-      {loom_index_shrsi_build, 3, {input, 1, 0, 8, 0}},
-      {loom_index_rem_build, 8, {input, 1, 0, 1, 8}},
-      {loom_index_andi_build, 7, {input, 1, 0, 1, 8}},
+      {loom_index_div_build, 8, {input, input, 1, 0, 8, 0}},
+      {loom_index_shrui_build, 3, {input, input, 1, 0, 8, 0}},
+      {loom_index_shrsi_build, 3, {input, input, 1, 0, 8, 0}},
+      {loom_index_rem_build, 8, {input, input, 1, 0, 1, 8}},
+      {loom_index_andi_build, 7, {input, input, 1, 0, 1, 8}},
   };
   for (const auto& test_case : cases) {
     const auto operand =
@@ -1211,7 +1248,7 @@ TEST_F(SymbolicExprTest, ProjectionGrowthPreservesSummariesAndMaterialization) {
     }
   }
   ASSERT_NE(first_summary.projection, nullptr);
-  const loom_symbolic_projection_t expected = {input, 1, 0, 8, 0};
+  const loom_symbolic_projection_t expected = {input, input, 1, 0, 8, 0};
   EXPECT_TRUE(
       loom_symbolic_projection_equal(first_summary.projection, &expected));
 
@@ -1279,7 +1316,7 @@ TEST_F(SymbolicExprTest,
       EXPECT_EQ(summary.projection, nullptr);
     } else {
       ASSERT_NE(summary.projection, nullptr);
-      const loom_symbolic_projection_t expected = {input, 3, 7, 8, 512};
+      const loom_symbolic_projection_t expected = {input, input, 3, 7, 8, 512};
       EXPECT_TRUE(
           loom_symbolic_projection_equal(summary.projection, &expected));
     }

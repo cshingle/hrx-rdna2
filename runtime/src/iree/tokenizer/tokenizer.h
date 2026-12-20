@@ -25,24 +25,24 @@ extern "C" {
 // buffers reduce overflow growth for long pre-tokenizer segments. Capacity
 // never establishes a segmentation boundary or changes the resulting tokens.
 //
-// The transform buffer uses double-buffer mode, so the logical capacity is half
-// the allocation. The second half mirrors wrapped bytes so the segmenter
-// and model can borrow one contiguous span across a wrap.
+// The segmenter and model borrow a contiguous window of transformed text.
+// Up to half the allocation can be live. Once both readers release at least
+// that many bytes, the encoder moves the remaining suffix to the start.
 //
 // Maximum recommended initial transform buffer allocation. When overriding
 // this cap, use a power of two at least as large as the minimum below.
 // An 8 KiB allocation gives the encoder 4 KiB of logical capacity. The
 // default 16 KiB allocation provides 8 KiB of logical capacity.
 //
-// A smaller ring leaves more cache space for other pipeline stages, such
-// as the DFAs in a multi-stage pre-tokenizer. A larger ring can accommodate
+// A smaller buffer leaves more cache space for other pipeline stages, such
+// as the DFAs in a multi-stage pre-tokenizer. A larger buffer can accommodate
 // a longer unresolved segment before the encoder allocates and copies it.
 #ifndef IREE_TOKENIZER_TRANSFORM_BUFFER_MAX_SIZE
 #define IREE_TOKENIZER_TRANSFORM_BUFFER_MAX_SIZE (16 * 1024)
 #endif
 
 // Normalizer expansion factor for transform buffer sizing.
-// The ring buffer's logical capacity (allocation / 2) must be large enough to
+// The buffer's logical capacity (allocation / 2) must be large enough to
 // hold the entire normalized output of a segment. Normalizers can expand input:
 // the replace normalizer substitutes 1-byte spaces with 3-byte ▁ (U+2581),
 // so that normalizer expands space-heavy text by 3x. This sizing heuristic is
@@ -501,15 +501,24 @@ iree_status_t iree_tokenizer_decode_batch(
 iree_status_t iree_tokenizer_encode_state_calculate_size(
     const iree_tokenizer_t* tokenizer, iree_host_size_t* out_size);
 
+// Returns the shortest raw spelling in bytes, or zero if raw matching is
+// disabled, absent, or either matching stage needs surrounding context.
+// With a nonzero hint, callers can size the transform buffer for the largest
+// gap between expected raw matches and divide the total matched byte length
+// by the hint to estimate their ID count. Both buffers may require growth if
+// the text does not match.
+iree_host_size_t iree_tokenizer_raw_token_size_hint(
+    const iree_tokenizer_t* tokenizer, iree_tokenizer_encode_flags_t flags);
+
 // Calculates the recommended transform buffer size for encoding text.
 // The returned size is guaranteed to be:
-//   - A power of two (required by ring buffer mode)
+//   - A power of two
 //   - At least IREE_TOKENIZER_TRANSFORM_BUFFER_MIN_SIZE
 //   - At most IREE_TOKENIZER_TRANSFORM_BUFFER_MAX_SIZE
 //
 // The text size is multiplied by
 // IREE_TOKENIZER_TRANSFORM_BUFFER_EXPANSION_FACTOR to account for normalizer
-// expansion (e.g., space → ▁ is 1→3 bytes). The ring buffer's logical capacity
+// expansion (e.g., space → ▁ is 1→3 bytes). The buffer's logical capacity
 // is allocation/2. For example, with the defaults a 4 KiB chunk yields a
 // 12 KiB estimate, rounded up to a 16 KiB allocation with 8 KiB usable.
 //
@@ -538,7 +547,7 @@ static inline iree_host_size_t iree_tokenizer_transform_buffer_recommended_size(
 
 // Calculates the initial transform buffer size for one-shot encoding.
 // When the full input is available, sizing without the streaming cap
-// reduces ring growth and copying for long pre-tokenizer segments.
+// reduces buffer growth and copying for long pre-tokenizer segments.
 static inline iree_host_size_t iree_tokenizer_transform_buffer_oneshot_size(
     iree_host_size_t text_size) {
   iree_host_size_t expanded =
@@ -557,6 +566,8 @@ static inline iree_host_size_t iree_tokenizer_transform_buffer_oneshot_size(
 // |state_storage| must have iree_max_align_t alignment and at least the size
 // returned by iree_tokenizer_encode_state_calculate_size. |transform_buffer|
 // is byte-aligned scratch with a power-of-two size of at least 8 bytes.
+// Both buffers may be uninitialized. Each stage initializes its own state
+// and reads only the live ranges of scratch written by its producers.
 // Set AT_INPUT_START for a new sequence. To request token spans, set
 // TRACK_OFFSETS and provide a token_offsets destination. The pipeline
 // accepts |offset_runs| but does not yet map spans back to the source.
@@ -588,6 +599,36 @@ void iree_tokenizer_encode_state_deinitialize(
 iree_status_t iree_tokenizer_encode_state_reset(
     iree_tokenizer_encode_state_t* state, iree_tokenizer_encode_flags_t flags);
 
+// Consecutive copies of one added token recognized in the original input.
+typedef struct iree_tokenizer_raw_token_run_t {
+  // Start of the first spelling in input bytes, excluding stripped whitespace.
+  uint64_t byte_offset;
+  // Position of the first ID in the output, including any framing tokens.
+  uint64_t token_offset;
+  // Number of IDs emitted, each at the next consecutive spelling.
+  iree_host_size_t count;
+  // Bytes per spelling.
+  uint32_t byte_length;
+  // Vocabulary ID shared by the entire run.
+  iree_tokenizer_token_id_t id;
+} iree_tokenizer_raw_token_run_t;
+
+// Synchronous notification of emitted IDs. |run| is borrowed for the call.
+typedef void (*iree_tokenizer_raw_token_callback_fn_t)(
+    void* user_data, const iree_tokenizer_raw_token_run_t* run);
+
+// Observes pre-normalization matches in output order. Install after
+// initializing or resetting |state| and before feeding input. Both feed and
+// finalize may call |callback|. A run may be split across calls. Normalized,
+// model, and template tokens advance the output position without generating
+// notifications. This is independent of TRACK_OFFSETS and needs no per-token
+// offset storage. Reset clears the callback. |user_data| must remain valid
+// until then or until deinitialization. The callback must not reenter or modify
+// the encoder.
+void iree_tokenizer_encode_state_observe_raw_tokens(
+    iree_tokenizer_encode_state_t* state,
+    iree_tokenizer_raw_token_callback_fn_t callback, void* user_data);
+
 // Returns true if the encode state retains work that may produce more tokens.
 // Finalize must be called at least once after all input is accepted, then
 // repeated while this query is true. This query does not modify the state.
@@ -600,13 +641,14 @@ bool iree_tokenizer_encode_state_has_pending(
 //
 // Pull-based model: Output buffer capacity drives processing. The encoder
 // pulls data through the pipeline (normalizer → segmenter → model) to
-// fill the output buffer. Processing stops when output is full or input
-// is exhausted.
+// fill the output buffer. After writing the last available token it stops
+// pulling more input. It may already have consumed lookahead to determine
+// that token. A feed with zero capacity can stage input for a later pull.
 //
 // Returns:
 // - |out_bytes_consumed|: Bytes consumed from |chunk|. May be less than
-//   chunk.size if internal buffers (transform_buffer) fill up. Caller should
-//   retry with remaining bytes: chunk.data + *out_bytes_consumed.
+//   chunk.size due to output capacity or an incomplete character. Retain
+//   the remaining bytes starting at chunk.data + *out_bytes_consumed.
 // - |out_token_count|: Tokens written to |output|.
 //
 // The function always makes progress if possible: it will consume input

@@ -22,8 +22,9 @@
 // Streaming processes complete pre-tokenizer segments independently. An
 // unfinished segment remains caller-owned: merge-priority dependencies can
 // propagate arbitrarily farther than the longest vocabulary token. Computed
-// tokens are retained when output fills. Common words use fixed state storage;
-// large segments use reusable overflow workspace owned by the caller allocator.
+// tokens are retained when output fills. Long segments can reuse fixed
+// storage across proven token boundaries. If a merge needs more workspace,
+// it grows through the caller's allocator.
 
 #ifndef IREE_TOKENIZER_MODEL_BPE_H_
 #define IREE_TOKENIZER_MODEL_BPE_H_
@@ -66,12 +67,9 @@ typedef enum iree_tokenizer_bpe_flag_bits_e {
   // in input bytes while keeping the original spellings for lookup and decode.
   // Used by GPT-2, RoBERTa, BART, GPT-J, GPT-Neo, and many others.
   IREE_TOKENIZER_BPE_FLAG_BYTE_LEVEL_INPUT = 1 << 3,
-  // Enable the word cache for repeated-segment memoization.
-  // When set: a direct-mapped hash cache stores tokenization results for
-  // complete segments, avoiding redundant BPE merge computation for words that
-  // appear multiple times. Only effective when the pre-tokenizer produces
-  // word-level segments (Split, ByteLevel+regex, Metaspace+split=true).
-  // Long unsplit segments generally exceed the cache's key size.
+  // Cache complete segment encodings in caller-owned state. Appropriate for
+  // pre-tokenizers that split text into words. Oversized records and calls
+  // requesting byte offsets bypass the cache.
   IREE_TOKENIZER_BPE_FLAG_ENABLE_WORD_CACHE = 1 << 4,
 } iree_tokenizer_bpe_flag_bits_t;
 typedef uint32_t iree_tokenizer_bpe_flags_t;
@@ -97,7 +95,7 @@ iree_status_t iree_tokenizer_bpe_model_allocate(
     const iree_tokenizer_vocab_t* vocab, iree_tokenizer_bpe_flags_t flags,
     iree_allocator_t allocator, iree_tokenizer_model_t** out_model);
 
-// Sets the end-of-word suffix for BPE encoding.
+// Sets the end-of-word suffix before sharing the model or creating states.
 //
 // When set, this suffix is appended to each segment before tokenization.
 // Used by CLIP-style models where tokens like "a</w>" represent word-final

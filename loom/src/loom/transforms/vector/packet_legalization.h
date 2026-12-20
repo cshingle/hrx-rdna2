@@ -84,28 +84,31 @@ iree_status_t loom_vector_packet_legalize_table_lookup(
     const loom_target_vector_packet_policy_t* policy,
     loom_vector_packet_shape_t shape, bool* out_rewritten);
 
-// Exposes an exclusive fixed window at a deferred load when a consumer
-// cannot stage it or rebuilding the window would exceed the static budget.
+// Exposes fixed windows at a deferred load when the complete read or a
+// projection exceeds the static budget. A register-only consumer can also
+// take an exclusive window directly.
 iree_status_t loom_vector_packet_project_deferred_load(
     loom_target_legalization_context_t* context, loom_op_t* op,
     bool* out_rewritten);
 
 // Packetizes a dense vector load into target-admitted native widths and
-// concatenates the packets into the original logical vector. Returns false
-// through |out_rewritten| when the access or policy does not admit an exact
-// split. Requiring native memory reserves a bare load for a physical transfer;
-// a computation consuming the load can also use the target memory policy.
+// concatenates the packets into the original logical vector. A composed
+// transfer can capture its users' windows when the full read or its
+// selections exceed the budget. Requiring native memory reserves a bare
+// load for a physical transfer.
 iree_status_t loom_vector_packet_legalize_load(
     loom_target_legalization_context_t* context, loom_op_t* op,
     const loom_target_vector_packet_policy_t* policy,
     bool require_native_memory, bool* out_rewritten);
 
-// Returns whether a dense vector store can consume packets of |lane_count|
-// and the final shorter packet directly from the producer.
-iree_status_t loom_vector_packet_store_supports_partition(
+// Classifies an admitted producer partition including any smaller tail.
+// Shared stores distinguish full native transfers from split transfers.
+// Retains the admitted coordinates and cache hints in |out_memory|.
+iree_status_t loom_vector_packet_store_partition_support(
     loom_target_legalization_context_t* context, const loom_op_t* op,
-    const loom_target_vector_packet_policy_t* policy, uint32_t lane_count,
-    bool* out_supported);
+    uint32_t lane_count, uint32_t packet_count, bool shared_snapshot,
+    loom_vector_packet_memory_t* out_memory,
+    loom_vector_packet_memory_support_t* out_support);
 
 // Packetizes a dense vector store into target-admitted native widths. Exact
 // partitions retained from an oversized producer graph are stored directly
@@ -121,10 +124,12 @@ iree_status_t loom_vector_packet_legalize_store(
 
 // Partitions an expression at its computation width before native transfers
 // and intermediate operations are selected. Ordinary read-motion and aliasing
-// rules still apply. Shares the lazy read barriers across a batch of stores
-// and never introduces private storage to make an early split possible.
+// rules still apply. Uses the caller's indexed view regions when available
+// and shares the lazy read barriers across a batch of stores. Never introduces
+// private storage to make an early split possible.
 iree_status_t loom_vector_packet_partition_computation_store(
     loom_rewriter_t* rewriter, loom_op_t* store, uint16_t packet_bits,
+    const loom_view_region_table_t* view_regions,
     loom_motion_read_barrier_table_t** read_barriers, bool* out_rewritten);
 
 // Packetizes a vector reduction's decomposable producer graph and carries the

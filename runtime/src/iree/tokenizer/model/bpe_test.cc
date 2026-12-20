@@ -82,6 +82,78 @@ TEST_F(BPEModelTest, StateSizeIsReasonable) {
   EXPECT_LE(state_size, 65536u);
 }
 
+TEST_F(BPEModelTest, WordCacheRequiresTheCompleteLiveSpelling) {
+  ScopedVocabBuilder builder;
+  builder.AddToken(0, "a");
+  builder.AddToken(255, "b");
+  CreateModel(builder, IREE_TOKENIZER_BPE_FLAG_ENABLE_WORD_CACHE);
+
+  // Equal lengths and identical ends select the same slot. An omitted NUL
+  // in the middle also changes the number of IDs.
+  std::string text;
+  std::vector<iree_tokenizer_segment_t> segments;
+  std::vector<int32_t> expected;
+  auto append = [&](const std::string& word) {
+    segments.push_back({text.size(), text.size() + word.size()});
+    text += word;
+    for (char c : word) {
+      if (c) {
+        expected.push_back(c == 'a' ? 0 : 255);
+      }
+    }
+  };
+  for (char middle : {'a', 'b', '\0', 'a'}) {
+    append(std::string(8, 'a') + middle + std::string(8, 'b'));
+  }
+
+  // At 1,640 IDs the record occupies exactly 8 KiB. It overwrites the
+  // payload of "ab", whose slot still contains the complete matching key.
+  append("ab");
+  append(std::string(1640, 'b'));
+  append("ab");
+  append(std::string(1641, 'a'));
+  append("ab");
+  TestEncode(model(), text, segments, expected, false);
+}
+
+TEST_F(BPEModelTest, InterruptedCachedWordCanResumeWithOffsets) {
+  ScopedVocabBuilder builder;
+  builder.AddToken(0, "a");
+  builder.AddToken(255, "b");
+  CreateModel(builder, IREE_TOKENIZER_BPE_FLAG_ENABLE_WORD_CACHE);
+  ScopedModelState state(model());
+
+  const auto input = iree_make_const_byte_span("a?b", 3);
+  iree_tokenizer_segment_t segment = {100, 103};
+  auto segments = iree_tokenizer_make_segment_list(&segment, 1);
+  segments.buffer_offset = 100;
+  int32_t ids[2];
+  size_t consumed = 0, count = 0;
+  auto output = iree_tokenizer_make_token_output(ids, nullptr, nullptr, 2);
+  IREE_ASSERT_OK(iree_tokenizer_model_state_encode(state.get(), input, segments,
+                                                   output, &consumed, &count));
+  ASSERT_EQ(count, 2u);
+  state.Reset();
+
+  // One slot cannot accept the cached pair. The pending second ID must
+  // retain its true origin, including the gap left by the unknown symbol.
+  output.capacity = 1;
+  IREE_ASSERT_OK(iree_tokenizer_model_state_encode(state.get(), input, segments,
+                                                   output, &consumed, &count));
+  EXPECT_EQ(consumed, 0u);
+  ASSERT_EQ(count, 1u);
+  EXPECT_EQ(ids[0], 0);
+  iree_tokenizer_offset_t offset;
+  output.token_offsets = &offset;
+  IREE_ASSERT_OK(
+      iree_tokenizer_model_state_finalize(state.get(), output, &count));
+  ASSERT_EQ(count, 1u);
+  EXPECT_EQ(ids[0], 255);
+  EXPECT_EQ(offset.start, 102u);
+  EXPECT_EQ(offset.end, 103u);
+  EXPECT_FALSE(iree_tokenizer_model_state_has_pending(state.get()));
+}
+
 //===----------------------------------------------------------------------===//
 // No-ops
 //===----------------------------------------------------------------------===//
@@ -160,10 +232,8 @@ TEST_F(BPEModelTest, MultipleSegments) {
 // Streaming Behavior
 //===----------------------------------------------------------------------===//
 
-// Note: has_pending() and finalize() are internally verified by test utils.
-// BPE never buffers, so has_pending() is always false.
-
-TEST_F(BPEModelTest, HasPendingAlwaysFalse) {
+// TestEncode checks finalization after consuming complete words.
+TEST_F(BPEModelTest, FinalizeEmptyState) {
   ScopedVocabBuilder builder;
   builder.AddToken(0, "a");
 
@@ -171,30 +241,6 @@ TEST_F(BPEModelTest, HasPendingAlwaysFalse) {
 
   ScopedModelState state(model());
   EXPECT_FALSE(iree_tokenizer_model_state_has_pending(state.get()));
-
-  // Even after encoding.
-  iree_tokenizer_segment_t segments[] = {{0, 1}};
-  iree_tokenizer_token_id_t tokens[8];
-  iree_host_size_t segments_consumed = 0;
-  iree_host_size_t token_count = 0;
-  const char* text = "a";
-  iree_const_byte_span_t buffer = {reinterpret_cast<const uint8_t*>(text), 1};
-
-  IREE_ASSERT_OK(iree_tokenizer_model_state_encode(
-      state.get(), buffer, iree_tokenizer_make_segment_list(segments, 1),
-      iree_tokenizer_make_token_output(tokens, NULL, NULL, 8),
-      &segments_consumed, &token_count));
-
-  EXPECT_FALSE(iree_tokenizer_model_state_has_pending(state.get()));
-}
-
-TEST_F(BPEModelTest, FinalizeProducesNothing) {
-  ScopedVocabBuilder builder;
-  builder.AddToken(0, "a");
-
-  CreateModel(builder);
-
-  ScopedModelState state(model());
 
   iree_tokenizer_token_id_t tokens[8];
   iree_host_size_t token_count = 0;
@@ -203,7 +249,6 @@ TEST_F(BPEModelTest, FinalizeProducesNothing) {
       state.get(), iree_tokenizer_make_token_output(tokens, NULL, NULL, 8),
       &token_count));
 
-  // BPE never buffers, so finalize produces nothing.
   EXPECT_EQ(token_count, 0u);
 }
 

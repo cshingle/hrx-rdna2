@@ -184,12 +184,17 @@ static const loom_target_vector_packet_policy_t kSpirvVectorPacketPolicy = {
              LOOM_TARGET_VECTOR_PACKET_POLICY_FLAG_MEMORY_ROOT_COMPONENTS |
              LOOM_TARGET_VECTOR_PACKET_POLICY_FLAG_DYNAMIC_SNAPSHOT_SELECTION |
              LOOM_TARGET_VECTOR_PACKET_POLICY_FLAG_BOUNDARY_PROJECTION |
-             LOOM_TARGET_VECTOR_PACKET_POLICY_FLAG_SCALAR_MEMORY_FOR_COMPUTE |
+             LOOM_TARGET_VECTOR_PACKET_POLICY_FLAG_RETAIN_COMPUTE_WIDTH |
              LOOM_TARGET_VECTOR_PACKET_POLICY_FLAG_NO_PRIVATE_STAGING |
+             LOOM_TARGET_VECTOR_PACKET_POLICY_FLAG_GROUP_NATIVE_READS |
              LOOM_TARGET_VECTOR_PACKET_POLICY_FLAG_REPLAY_REQUIRES_CONTRACT,
     .structural_lane_limits = kSpirvVectorPacketStructuralLaneLimits,
     .maximum_unpacketized_bit_count = 256u,
     .maximum_component_expansion_op_count = 128u,
+    // Strides sharing nine low address bits can serialize simultaneous
+    // transfers. The row spacing governs issue order, not base alignment.
+    .row_store_bytes = 64,
+    .row_stagger_bits = 9,
     .native_bit_count_count = IREE_ARRAYSIZE(kSpirvVectorPacketBitCounts),
     .native_lane_count_count = IREE_ARRAYSIZE(kSpirvVectorPacketLaneCounts),
     .structural_lane_limit_count =

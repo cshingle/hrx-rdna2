@@ -286,6 +286,8 @@ static iree_status_t loom_storage_access_enqueue_function(
     record->graph.has_unbounded_memory_access =
         loom_func_like_effect_contract(function) !=
         LOOM_CALLABLE_EFFECT_CONTRACT_PURE;
+    record->graph.unbounded_read_spaces =
+        loom_callable_effects_read_memory_spaces(function);
     record->graph.unbounded_write_spaces =
         loom_callable_effects_written_memory_spaces(function);
   } else {
@@ -769,8 +771,7 @@ static iree_status_t loom_storage_access_visit(
     }
   }
   const bool is_return =
-      op->operand_count && iree_any_bit_set(traits, LOOM_TRAIT_TERMINATOR) &&
-      loom_func_like_op_is_body_exit(module, state->current->function, op);
+      loom_func_like_op_is_return(module, state->current->function, op);
   for (uint16_t i = 0; i < op->operand_count; ++i) {
     if (loom_storage_access_is_reference(module, operands[i])) {
       if (is_return) {
