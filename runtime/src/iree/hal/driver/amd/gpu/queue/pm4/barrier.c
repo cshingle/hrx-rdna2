@@ -9,12 +9,13 @@
 #include "iree/hal/driver/amd/gpu/queue/isa.h"
 #include "iree/hal/driver/amd/gpu/queue/pm4/commands.h"
 
-// ACQUIRE_MEM GCR fields. Bit 6 writes back scalar K$ on GFX11/GFX12.0 and
-// vector V$ on GFX12.5. Whole-cache promotion must preserve either kind of
-// dirty line; a graphics compiler's read-only scalar-cache premise does not
-// apply to arbitrary HIP/Loom code. Forward order carries lower writeback
-// through L2.
+// ACQUIRE_MEM GCR fields. Bit 6 writes back scalar K$ (GLK_WB on GFX10) on
+// GFX11/GFX12.0 and vector V$ on GFX12.5. Whole-cache promotion must preserve
+// either kind of dirty line; a graphics compiler's read-only scalar-cache
+// premise does not apply to arbitrary HIP/Loom code. Forward order carries
+// lower writeback through L2.
 enum {
+  IREE_HAL_AMD_GPU_PM4_GCR_GLM_WB = 1u << 4,
   IREE_HAL_AMD_GPU_PM4_GCR_GLM_INV = 1u << 5,
   IREE_HAL_AMD_GPU_PM4_GCR_LOWER_WB = 1u << 6,
   IREE_HAL_AMD_GPU_PM4_GCR_GLK_INV = 1u << 7,
@@ -31,7 +32,11 @@ iree_status_t iree_hal_amd_gpu_pm4_barrier_profile_initialize(
     iree_hal_amd_gpu_pm4_barrier_profile_t* out_profile) {
   *out_profile = (iree_hal_amd_gpu_pm4_barrier_profile_t){0};
   const iree_hal_amd_gpu_queue_isa_t isa = iree_hal_amd_gpu_queue_isa(gfxip);
-  if (!iree_hal_amd_gpu_queue_isa_has_pm4(isa)) {
+  // RDNA2 offers AQL queues, not PM4 queues, but the IBs it runs carry the
+  // same ACQUIRE_MEM cache-control encoding as PM4 queues (mesa's
+  // ac_emit_cp_acquire_mem GFX10 branch), so accept it by compiler IP.
+  const bool gfx10 = gfxip.major == 10;
+  if (!gfx10 && !iree_hal_amd_gpu_queue_isa_has_pm4(isa)) {
     return iree_make_status(IREE_STATUS_UNIMPLEMENTED,
                             "PM4 cache encoding is unavailable for gfx%u.%u.%u",
                             gfxip.major, gfxip.minor, gfxip.stepping);
@@ -42,17 +47,22 @@ iree_status_t iree_hal_amd_gpu_pm4_barrier_profile_initialize(
       IREE_HAL_AMD_GPU_PM4_GCR_LOWER_WB | IREE_HAL_AMD_GPU_PM4_GCR_SEQ_FORWARD;
   const uint32_t shader = lower_writeback | IREE_HAL_AMD_GPU_PM4_GCR_GLK_INV |
                           IREE_HAL_AMD_GPU_PM4_GCR_GLV_INV |
-                          (gfx11 ? IREE_HAL_AMD_GPU_PM4_GCR_GLM_INV |
-                                       IREE_HAL_AMD_GPU_PM4_GCR_GL1_INV
-                                 : 0);
+                          ((gfx10 || gfx11) ? IREE_HAL_AMD_GPU_PM4_GCR_GLM_INV |
+                                                  IREE_HAL_AMD_GPU_PM4_GCR_GL1_INV
+                                            : 0);
+  // Through GFX11 an L2 operation must invalidate the metadata cache too,
+  // and a metadata writeback is only valid paired with the invalidate.
+  const uint32_t metadata_writeback = gfx10 ? IREE_HAL_AMD_GPU_PM4_GCR_GLM_WB : 0;
   const uint32_t system_scope =
       gfx125 ? IREE_HAL_AMD_GPU_PM4_GCR_GL2_SCOPE_ALL : 0;
   *out_profile = (iree_hal_amd_gpu_pm4_barrier_profile_t){
       .shader = shader,
-      .release =
-          lower_writeback | IREE_HAL_AMD_GPU_PM4_GCR_GL2_WB | system_scope,
+      .release = lower_writeback | IREE_HAL_AMD_GPU_PM4_GCR_GL2_WB |
+                 (gfx10 ? IREE_HAL_AMD_GPU_PM4_GCR_GLM_INV : 0) |
+                 metadata_writeback | system_scope,
       .acquire = shader | IREE_HAL_AMD_GPU_PM4_GCR_GL2_WB |
-                 IREE_HAL_AMD_GPU_PM4_GCR_GL2_INV | system_scope,
+                 IREE_HAL_AMD_GPU_PM4_GCR_GL2_INV | metadata_writeback |
+                 system_scope,
       // Cover the shader cache lines that can fetch a neighboring slot.
       // PAL uses the same spacing for execute-indirect spill tables.
       .shader_input_granule = gfx11 ? 128 : 256,
