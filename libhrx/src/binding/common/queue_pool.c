@@ -389,8 +389,11 @@ iree_status_t iree_hal_streaming_queue_pool_acquire(
   // reservation guarantee. Prefer empty and ordinary idle candidates before a
   // cached cooperative class, and preserve that class from duplicate growth;
   // a distinct requested class may replace it.
+  // Families without cooperative dispatch need the same preservation: an
+  // occupied matching class must share before the final slot is duplicated,
+  // or no capacity is left for a later distinct priority class.
   const bool preserve_cooperative_from_duplicate =
-      pool->supports_cooperative_dispatch && !requests_cooperative &&
+      !requests_cooperative &&
       ((!has_cooperative_slot && growth_candidate_count <= 1) ||
        growth_replaces_cooperative);
   bool selected_needs_acquisition = false;
