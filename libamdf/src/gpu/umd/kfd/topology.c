@@ -788,6 +788,10 @@ amdf_gpu_kfd_topology_execution_resources(
   const uint32_t minor = properties->gfx_ip.minor;
   const bool gfx9 = amdf_gpu_kfd_topology_supports_gfx9_compute(topology);
   const bool paired = major == 11 || (major == 12 && minor == 0);
+  // GC 10 (RDNA2) places compute queues over CU masks: one unit per
+  // resource, no pairing. Without this the family reports one
+  // indivisible resource and independent queue placement cannot grow.
+  const bool gc10 = major == 10;
   // GC 12.1 maps one logical bit to a native pair; its reported compute-unit
   // count already uses that unit. Compiler GFX125x alone does not identify the
   // installed native mapper, so require its exact discovery identity.
@@ -795,7 +799,8 @@ amdf_gpu_kfd_topology_execution_resources(
                      topology->gc_ip.major == 12 &&
                      topology->gc_ip.minor == 1 &&
                      topology->gc_ip.revision == 0;
-  if ((!gfx9 && !paired && !gc121) || unit_count == 0 || unit_count > 1024 ||
+  if ((!gfx9 && !gc10 && !paired && !gc121) || unit_count == 0 ||
+      unit_count > 1024 ||
       group_count == 0 || (paired && group_count != 1)) {
     return (amdf_gpu_execution_resource_geometry_t){0};
   }
