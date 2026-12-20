@@ -24,7 +24,9 @@ bool amdf_gpu_kfd_compute_storage_plan(
   const bool gfx9 = amdf_gpu_kfd_topology_supports_gfx9_compute(topology);
   const bool expanded_save_area =
       properties->gfx_ip.major == 12 && properties->gfx_ip.minor == 5;
-  if (!gfx9 && properties->gfx_ip.major != 11 &&
+  // RDNA2 offers AQL user queues with kernel-provided save areas (mesa and
+  // ROCr drive them this way); accept its compiler IP here as well.
+  if (!gfx9 && properties->gfx_ip.major != 10 && properties->gfx_ip.major != 11 &&
       !(properties->gfx_ip.major == 12 &&
         (properties->gfx_ip.minor == 0 || expanded_save_area))) {
     return false;
