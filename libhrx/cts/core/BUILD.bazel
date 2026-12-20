@@ -56,5 +56,6 @@ exports_files(
         "amdgpu_hip_cooperative_test_data.hpp",
         "amdgpu_hip_module_library_test_data.hpp",
         "amdgpu_hip_printf_test_data.hpp",
+        "amdgpu_hip_unaligned_wide_access_test_data.hpp",
     ],
 )
