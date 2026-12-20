@@ -164,10 +164,14 @@ bool amdf_gpu_kfd_aql_queue_plan(const amdf_gpu_kfd_topology_t* topology,
                           properties->gfx_ip.major == 12 ? 67106816 : 8387584,
                       // Unsigned 32-bit swizzled scratch with thread-ID
                       // addition. On GFX11 and GFX12 the CP supplies
-                      // INDEX_STRIDE for the dispatched wave size.
+                      // INDEX_STRIDE for the dispatched wave size. GFX10
+                      // shares the word1 encoding but its 7-bit FORMAT,
+                      // RESOURCE_LEVEL, and OOB fields shift word3.
                       .resource_descriptor =
                           {0, UINT32_C(1) << (per_engine ? 30 : 31), 0,
-                           per_engine ? 0x20814fac : 0x00ea4fac},
+                           properties->gfx_ip.major == 10
+                               ? 0x21814fac
+                               : per_engine ? 0x20814fac : 0x00ea4fac},
                   },
               .inactive_signal_byte_offset = 256,
           },
