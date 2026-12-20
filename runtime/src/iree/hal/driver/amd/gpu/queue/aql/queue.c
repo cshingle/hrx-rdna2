@@ -1050,6 +1050,12 @@ static iree_status_t iree_hal_amd_gpu_aql_queue_dispatch(
     iree_hal_dispatch_flags_t flags) {
   iree_hal_amd_gpu_aql_queue_t* queue = (void*)base;
   IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_aql_check_acceptance(queue));
+  if (iree_hal_dispatch_uses_indirect_arguments(flags) &&
+      queue->options.programs->indirect == 0) {
+    return iree_make_status(IREE_STATUS_UNIMPLEMENTED,
+                            "indirect argument dispatch requires a builtin "
+                            "patch kernel that this ISA does not provide");
+  }
   const iree_hal_amd_gpu_aql_function_t* function = NULL;
   IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_executable_lookup_aql_for_queue(
       executable, token, queue->options.queue_ordinal, &function));

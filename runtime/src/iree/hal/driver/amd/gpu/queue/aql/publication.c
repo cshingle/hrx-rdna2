@@ -636,9 +636,16 @@ iree_hal_amd_gpu_aql_publish_result_t iree_hal_amd_gpu_aql_publish_control(
     *out_status = status;
     return IREE_HAL_AMD_GPU_AQL_PUBLISH_DONE;
   }
-  const bool program = iree_hal_amd_gpu_control_uses_program(
+  bool program = iree_hal_amd_gpu_control_uses_program(
       queue->base.queue_family, submission->control.target.buffer,
       submission->control.command);
+  if (program && queue->options.programs
+                     ->control[iree_hal_amd_gpu_control_program_index(
+                         submission->control.command)] == 0) {
+    // gfx10 places no builtin control programs; scalar control commands
+    // fall back to host-template emission (the !program path below).
+    program = false;
+  }
   if (!program && !queue->commands) {
     return IREE_HAL_AMD_GPU_AQL_PUBLISH_COMMANDS;
   }
@@ -1011,12 +1018,16 @@ iree_hal_amd_gpu_aql_publish_execute_prepared(
   // publish() changes initialization state, so native prelude emission must
   // consume the pre-publication facts captured above.
   if (amdf_status_is_ok(publication_status)) {
-    if (!host_template) {
+    if (!host_template && queue->options.programs->materialize != 0) {
       publication_status = iree_hal_amd_gpu_aql_program_emit(
           queue->options.programs, program, invocation->instance, block.offset,
           block.entry_count, ring, &queue->storage, packet_position,
           arguments->address + argument_offset, values_address, sample_address,
           upload, program_flags);
+    } else if (!host_template) {
+      // Empty builtin pool (no compiled device programs for this gfxip):
+      // command buffers must publish through host templates instead.
+      publication_status = amdf_make_api_status(AMDF_STATUS_CODE_UNSUPPORTED);
     } else if (!dispatch_only) {
       publication_status = iree_hal_amd_gpu_aql_program_emit_host(
           body_count, packets, command_data, ring, &queue->storage,

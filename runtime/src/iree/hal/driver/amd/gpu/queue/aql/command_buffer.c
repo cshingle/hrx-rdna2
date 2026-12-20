@@ -449,7 +449,10 @@ static iree_status_t iree_hal_amd_gpu_aql_command_end(
         buffer->recording.data.length &&
         (buffer->pool->storage.resident.host_access &
          AMDF_MEMORY_MAP_FLAG_WRITE);
-    if (!buffer->requires_resident_storage &&
+    // A pool without a materializer builtin (gfx10) has no device expansion
+    // path: recordings must seal as host templates so publication can emit
+    // them from the host, as the direct transfer path already does.
+    if ((!buffer->requires_resident_storage || !buffer->pool->materialize) &&
         (!buffer->recording.command_data.length ||
          (buffer->program->block_count == 1 &&
           buffer->recording.command_data.length <=
@@ -865,6 +868,11 @@ static iree_status_t iree_hal_amd_gpu_aql_command_dispatch(
         patch_offset +
             offsetof(iree_hal_amd_gpu_aql_indirect_arguments_t, grid_sync),
         grid_value, 0, IREE_HAL_AMD_GPU_RECORDING_FIXUP_TARGET_DATA));
+    if (!buffer->pool->indirect) {
+      return iree_make_status(IREE_STATUS_UNIMPLEMENTED,
+                              "indirect dispatch requires a builtin patch "
+                              "kernel that this ISA does not provide");
+    }
     packets[0] =
         iree_hal_amd_gpu_aql_indirect_packet(buffer->pool->indirect, 0);
     IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_aql_command_pointer(
@@ -997,6 +1005,11 @@ static iree_status_t iree_hal_amd_gpu_aql_command_transfer(
   }
   uint32_t update_offset = 0;
   if (update) {
+    // Reserve the block before the baked payload so it stays inside the
+    // block's data range: host template publication uploads exactly that
+    // range, and the source fixup resolves into it (resident publication
+    // covers the whole recording either way).
+    IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_aql_command_reserve_block(buffer, 1));
     buffer->requires_resident_storage = true;
     void* bytes = NULL;
     IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_recording_data(

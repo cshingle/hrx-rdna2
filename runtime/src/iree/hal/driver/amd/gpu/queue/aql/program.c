@@ -8,6 +8,7 @@
 
 #include "iree/base/internal/memory_copy.h"
 #include "iree/hal/driver/amd/gpu/queue/builtin.h"
+#include "iree/hal/driver/amd/gpu/queue/builtin/blit_gfx1030.inl"
 #include "iree/hal/driver/amd/status.h"
 
 iree_hal_amd_gpu_aql_packet_t iree_hal_amd_gpu_aql_control_program_packet(
@@ -33,12 +34,9 @@ iree_status_t iree_hal_amd_gpu_aql_program_pool_initialize(
       context->target_info.gfx_ip.stepping};
   const iree_hal_amd_gpu_builtin_set_t* set =
       iree_hal_amd_gpu_builtin_set(gfxip);
-  if (!set) {
-    return iree_make_status(
-        IREE_STATUS_UNIMPLEMENTED,
-        "AQL queue programs are unavailable for gfx%u.%u.%u", gfxip.major,
-        gfxip.minor, gfxip.stepping);
-  }
+  // gfx10 has no compiled builtin table (the loom descriptor sets start at
+  // RDNA3). The pool below places only the hand-written RDNA2 blit kernel;
+  // other queue programs stay absent and publication uses host templates.
   IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_program_pool_initialize(
       context, native_family_ordinal, queue_count,
       AMDF_MEMORY_ACCESS_READ | AMDF_MEMORY_ACCESS_WRITE |
@@ -47,23 +45,31 @@ iree_status_t iree_hal_amd_gpu_aql_program_pool_initialize(
   IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_input_memory_initialize(
       context, native_family_ordinal, AMDF_MEMORY_ACCESS_READ,
       &out_pool->inputs));
-  const struct {
+  struct builtin_entry {
     // Immutable instructions and native launch requirements.
     const iree_hal_amd_gpu_builtin_t* program;
+    // Instructions outside the shared table, or NULL to use the table.
+    const uint32_t* code;
     // Address of the placed AMDHSA descriptor.
     uint64_t* kernel_object;
   } builtins[] = {
-      {&set->blit, &out_pool->blit},
-      {&set->apply_fixups, &out_pool->fixup},
-      {&set->materialize, &out_pool->materialize},
-      {&set->patch_indirect, &out_pool->indirect},
-      {&set->materialize_profile, &out_pool->materialize_profile},
-      {&set->control_device_32, &out_pool->control[0]},
-      {&set->control_device_64, &out_pool->control[1]},
-      {&set->control_system_32, &out_pool->control[2]},
-      {&set->control_system_64, &out_pool->control[3]},
+      {&set->blit, NULL, &out_pool->blit},
+      {&set->apply_fixups, NULL, &out_pool->fixup},
+      {&set->materialize, NULL, &out_pool->materialize},
+      {&set->patch_indirect, NULL, &out_pool->indirect},
+      {&set->materialize_profile, NULL, &out_pool->materialize_profile},
+      {&set->control_device_32, NULL, &out_pool->control[0]},
+      {&set->control_device_64, NULL, &out_pool->control[1]},
+      {&set->control_system_32, NULL, &out_pool->control[2]},
+      {&set->control_system_64, NULL, &out_pool->control[3]},
   };
-  const uint32_t builtin_count = IREE_ARRAYSIZE(builtins);
+  uint32_t builtin_count = set ? IREE_ARRAYSIZE(builtins) : 0;
+  if (!set && gfxip.major == 10) {
+    builtins[0] = (struct builtin_entry){&iree_hal_amd_gpu_gfx10_blit,
+                                         iree_hal_amd_gpu_gfx10_blit_code,
+                                         &out_pool->blit};
+    builtin_count = 1;
+  }
   const uint64_t descriptor_length = 64;
   const uint64_t code_begin =
       iree_align_uint64(builtin_count * descriptor_length, 256);
@@ -96,7 +102,9 @@ iree_status_t iree_hal_amd_gpu_aql_program_pool_initialize(
     iree_unaligned_store_le_u32(descriptor + 52, builtin->compute_pgm_rsrc2);
     iree_unaligned_store_le_u16(descriptor + 56, builtin->code_properties);
     iree_unaligned_store_le_u16(descriptor + 58, builtin->kernarg_preload);
-    memcpy(contents.data + code_offset, iree_hal_amd_gpu_builtin_code(builtin),
+    memcpy(contents.data + code_offset,
+           builtins[i].code ? (const void*)builtins[i].code
+                            : (const void*)iree_hal_amd_gpu_builtin_code(builtin),
            builtin->code_length);
     *builtins[i].kernel_object = address + descriptor_offset;
     code_offset += iree_align_uint64(builtin->code_length, 256);

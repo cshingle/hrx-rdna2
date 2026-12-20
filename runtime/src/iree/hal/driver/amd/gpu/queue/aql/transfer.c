@@ -59,6 +59,10 @@ iree_status_t iree_hal_amd_gpu_aql_transfer_prepare_chunk(
   *out_chunk = (iree_hal_amd_gpu_aql_transfer_chunk_t){
       .next = transfer->cursor,
   };
+  if (!kernel) {
+    return iree_make_status(IREE_STATUS_UNIMPLEMENTED,
+                            "AQL transfers require the builtin blit kernel");
+  }
   iree_status_t status = iree_ok_status();
   while (out_chunk->next.index < transfer->count &&
          out_chunk->packet_count < packet_capacity &&
