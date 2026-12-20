@@ -1,5 +1,38 @@
 # HRX System
 
+## This fork: RDNA2 support line (cshingle/hrx-rdna2)
+
+A public product fork of [ROCm/hrx-system](https://github.com/ROCm/hrx-system)
+developing RDNA2 (GC 10) support. Developed and validated on an RX 6900 XT
+(gfx1030) with an RX 7900 XT (gfx1100) as the regression control.
+Apache-2.0, unchanged.
+
+### Goals
+1. Boot a production-shaped MoE inference server (llama.cpp style) end to
+   end under the HRX HIP runtime on gfx1030.
+2. Fix what the bring-up exposes: queue placement, VM memory policy, AQL
+   encoding and queue programs, and API reporting gaps.
+3. Keep durable conformance coverage for each failure class found, in the
+   upstream test tree where it fits.
+
+### Layout
+- `main`: this fork's working line. Validated upstream bases plus the
+  fork commits, one commit per fix. Clone and build this branch.
+- `upstream`: mirror of `ROCm/hrx-system`. Sync it by fast-forwarding,
+  merge into `main`, and re-run the gate suite before `main` advances.
+- Individual fixes may be proposed upstream as standalone bug reports or
+  pull requests; the fork does not depend on upstream acceptance.
+
+### Status (2026-12-20)
+- gfx1030 server boots and serves under HRX: chat and MTP speculative
+  decode work, with measured parity against stock ROCm on decode, matmul
+  compute, and copy bandwidth.
+- Open: MoE-streamed prefill trails stock by ~3x; restoring the
+  stream-level SDMA transfer export (hipHRXStreamCreateTransfer) is the
+  next fix.
+- Coverage added here: unaligned wide-access conformance tests in
+  `libhrx/cts`; the CTS queue tier passes on gfx1030.
+
 **[Documentation](https://rocm.github.io/hrx-system/loom/) ·
 [Get the SDK](https://rocm.github.io/hrx-system/loom/getting-started/acquiring-loom/) ·
 [Build from source](BUILDING.md)**
