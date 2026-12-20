@@ -255,6 +255,20 @@ amdf_status_t amdf_gpu_kfd_vm_acquire(
       .drm_fd = (uint32_t)render_descriptor,
       .gpu_id = topology->gpu_id,
   };
+  status = native_api->ioctl(native_api->user_data, kfd_descriptor,
+                             AMDKFD_IOC_ACQUIRE_VM, &acquire);
+  if (!amdf_status_is_ok(status)) {
+    return status;
+  }
+
+  // New queues copy the process device's SH_MEM_CONFIG at creation, and only
+  // this ioctl raises its alignment mode to UNALIGNED. The default mode
+  // truncates wide accesses whose address is not dword aligned.
+  struct kfd_ioctl_set_memory_policy_args policy = {
+      .default_policy = KFD_IOC_CACHE_POLICY_COHERENT,
+      .alternate_policy = KFD_IOC_CACHE_POLICY_COHERENT,
+      .gpu_id = topology->gpu_id,
+  };
   return native_api->ioctl(native_api->user_data, kfd_descriptor,
-                           AMDKFD_IOC_ACQUIRE_VM, &acquire);
+                           AMDKFD_IOC_SET_MEMORY_POLICY, &policy);
 }

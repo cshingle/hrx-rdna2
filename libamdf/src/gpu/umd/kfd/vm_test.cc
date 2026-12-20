@@ -29,6 +29,7 @@ enum class Operation {
   kSubmit,
   kWait,
   kAcquire,
+  kSetPolicy,
   kCloseBuffer,
   kUnmap,
   kFreeContext,
@@ -68,7 +69,9 @@ class NativeVm {
   static amdf_status_t Ioctl(void* user_data, int descriptor,
                              unsigned long request, void* arguments) {
     auto& self = *static_cast<NativeVm*>(user_data);
-    EXPECT_EQ(descriptor, request == AMDKFD_IOC_ACQUIRE_VM ? 11 : 12);
+    const bool kfd_fd = request == AMDKFD_IOC_ACQUIRE_VM ||
+                        request == AMDKFD_IOC_SET_MEMORY_POLICY;
+    EXPECT_EQ(descriptor, kfd_fd ? 11 : 12);
     Operation operation;
     if (request == DRM_IOCTL_AMDGPU_INFO) {
       operation = Operation::kQuery;
@@ -89,6 +92,8 @@ class NativeVm {
       operation = Operation::kWait;
     } else if (request == AMDKFD_IOC_ACQUIRE_VM) {
       operation = Operation::kAcquire;
+    } else if (request == AMDKFD_IOC_SET_MEMORY_POLICY) {
+      operation = Operation::kSetPolicy;
     } else if (request == DRM_IOCTL_GEM_CLOSE) {
       operation = Operation::kCloseBuffer;
     } else {
@@ -221,6 +226,14 @@ class NativeVm {
         self.acquired = true;
         break;
       }
+      case Operation::kSetPolicy: {
+        const auto* policy =
+            static_cast<kfd_ioctl_set_memory_policy_args*>(arguments);
+        EXPECT_TRUE(self.acquired);
+        EXPECT_EQ(policy->gpu_id, self.topology.gpu_id);
+        EXPECT_EQ(policy->default_policy, KFD_IOC_CACHE_POLICY_COHERENT);
+        break;
+      }
       case Operation::kCloseBuffer:
         EXPECT_TRUE(self.buffer_owned);
         EXPECT_EQ(static_cast<drm_gem_close*>(arguments)->handle, 9u);
@@ -330,7 +343,8 @@ TEST(KfdVmTest, CompletesCommandAndAcquiresBeforeReleasingBootstrap) {
       Operation::kCreateBuffer, Operation::kQueryMapping,
       Operation::kMap,          Operation::kMapGpu,
       Operation::kSubmit,       Operation::kWait,
-      Operation::kAcquire,      Operation::kCloseBuffer,
+      Operation::kAcquire,      Operation::kSetPolicy,
+      Operation::kCloseBuffer,
       Operation::kUnmap,        Operation::kFreeContext};
   EXPECT_EQ(native.operations, expected);
   EXPECT_EQ(native.Release(), AMDF_STATUS_OK);
@@ -350,7 +364,8 @@ TEST(KfdVmTest, ResumesInterruptedCompletionWithoutResubmitting) {
       Operation::kMap,          Operation::kMapGpu,
       Operation::kSubmit,       Operation::kWait,
       Operation::kWait,         Operation::kWait,
-      Operation::kAcquire,      Operation::kCloseBuffer,
+      Operation::kAcquire,      Operation::kSetPolicy,
+      Operation::kCloseBuffer,
       Operation::kUnmap,        Operation::kFreeContext};
   EXPECT_EQ(native.operations, expected);
 }
@@ -422,13 +437,13 @@ TEST(KfdVmTest, RejectsUnqualifiedNativeFormatsBeforeAllocating) {
 }
 
 TEST(KfdVmTest, PropagatesEachAcquisitionFailureAndReleasesPartialOwnership) {
-  for (size_t failure_call = 1; failure_call <= 9; ++failure_call) {
+  for (size_t failure_call = 1; failure_call <= 10; ++failure_call) {
     NativeVm native;
     native.failure_call = failure_call;
     EXPECT_EQ(native.Acquire(), amdf_make_status(AMDF_STATUS_DOMAIN_ERRNO, EIO))
         << failure_call;
     EXPECT_EQ(native.operations.size(), failure_call);
-    EXPECT_FALSE(native.acquired);
+    EXPECT_EQ(native.acquired, failure_call == 10);
     ASSERT_EQ(native.Release(), AMDF_STATUS_OK);
     EXPECT_FALSE(native.buffer_owned);
     EXPECT_FALSE(native.mapping_owned);
@@ -440,21 +455,21 @@ TEST(KfdVmTest, PropagatesEachAcquisitionFailureAndReleasesPartialOwnership) {
 }
 
 TEST(KfdVmTest, RetainsFailedReleaseWithoutRepeatingCompletedReleases) {
-  for (size_t failure_call = 10; failure_call <= 12; ++failure_call) {
+  for (size_t failure_call = 11; failure_call <= 13; ++failure_call) {
     NativeVm native;
     native.failure_call = failure_call;
     ASSERT_EQ(native.Acquire(), AMDF_STATUS_OK);
     EXPECT_EQ(native.Release(),
               amdf_make_status(AMDF_STATUS_DOMAIN_ERRNO, EIO));
     EXPECT_EQ(native.operations.size(), failure_call);
-    EXPECT_EQ(native.bootstrap.buffer_handle != 0, failure_call == 10);
-    EXPECT_EQ(native.bootstrap.mapping.byte_length != 0, failure_call <= 11);
+    EXPECT_EQ(native.bootstrap.buffer_handle != 0, failure_call == 11);
+    EXPECT_EQ(native.bootstrap.mapping.byte_length != 0, failure_call <= 12);
     EXPECT_NE(native.bootstrap.context_identifier, 0u);
     ASSERT_EQ(native.Release(), AMDF_STATUS_OK);
     EXPECT_FALSE(native.buffer_owned);
     EXPECT_FALSE(native.mapping_owned);
     EXPECT_FALSE(native.context_owned);
-    EXPECT_EQ(native.operations.size(), 13u);
+    EXPECT_EQ(native.operations.size(), 14u);
   }
 }
 
