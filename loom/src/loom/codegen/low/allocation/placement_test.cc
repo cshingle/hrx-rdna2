@@ -129,8 +129,9 @@ TEST(LowPlacementTest, DefiningTransferPrecedesEarlierCollectedUses) {
     IREE_ASSERT_OK(loom_low_func_def_build(
         &builder, 0, 0, 0, 0, 0, 0, 0, 0, 0, name, {}, 0, {}, {},
         LOOM_STRING_ID_INVALID, {}, loom_symbol_ref_t{0, symbol}, types, 2,
-        nullptr, 0, nullptr, 0, loom_parameterized_attr_array_empty(), nullptr,
-        0, LOOM_LOCATION_UNKNOWN, &function));
+        /*signature_flags=*/iree_const_byte_span_empty(), nullptr, 0, nullptr,
+        0, loom_parameterized_attr_array_empty(), nullptr, 0,
+        LOOM_LOCATION_UNKNOWN, &function));
     loom_region_t* body = loom_low_func_def_body(function);
     loom_builder_enter_region(&builder, function, body);
     const loom_value_id_t source = loom_region_entry_arg_id(body, 0);
@@ -209,7 +210,7 @@ TEST(LowPlacementTest, DefiningTransferPrecedesEarlierCollectedUses) {
                                                    &storage_origins));
     IREE_ASSERT_OK(loom_low_allocation_placement_build(
         &constraints, &kNoLoops, &domain, storage_origins, &liveness, nullptr,
-        0, {}, {preference_indices, &preference}, &module->arena,
+        0, nullptr, {preference_indices, &preference}, &module->arena,
         &module->arena, &placement, &preferences));
     // Explicit physical IDs are not linear bank coordinates. This target
     // preference is inapplicable even though both inputs are registers.
@@ -401,8 +402,9 @@ TEST(LowPlacementTest, RetainsOperandConstraintsAcrossExactTiesOnly) {
     IREE_ASSERT_OK(loom_low_func_def_build(
         &builder, 0, 0, 0, 0, 0, 0, 0, 0, 0, name, {}, 0, {}, {},
         LOOM_STRING_ID_INVALID, {}, loom_symbol_ref_t{0, symbol}, &type, 1,
-        nullptr, 0, nullptr, 0, loom_parameterized_attr_array_empty(), nullptr,
-        0, LOOM_LOCATION_UNKNOWN, &function));
+        /*signature_flags=*/iree_const_byte_span_empty(), nullptr, 0, nullptr,
+        0, loom_parameterized_attr_array_empty(), nullptr, 0,
+        LOOM_LOCATION_UNKNOWN, &function));
     loom_region_t* body = loom_low_func_def_body(function);
     loom_builder_enter_region(&builder, function, body);
     const loom_value_id_t source = loom_region_entry_arg_id(body, 0);
@@ -443,8 +445,8 @@ TEST(LowPlacementTest, RetainsOperandConstraintsAcrossExactTiesOnly) {
                                                    &storage_origins));
     IREE_ASSERT_OK(loom_low_allocation_placement_build(
         &constraints, &kNoLoops, &domain, storage_origins, &liveness, nullptr,
-        0, {}, {preference_indices, instruction_preferences}, &module->arena,
-        &module->arena, &placement, &preferences));
+        0, nullptr, {preference_indices, instruction_preferences},
+        &module->arena, &module->arena, &placement, &preferences));
     ASSERT_EQ(preferences.use_count, 3u);
     ASSERT_EQ(preferences.binding_count, 8u);
     EXPECT_EQ(preferences.instruction_use_count, 3u);
@@ -623,7 +625,8 @@ class LowPlacementStorageTest : public ::testing::Test {
     IREE_ASSERT_OK(loom_low_func_def_build(
         &builder, 0, 0, 0, 0, 0, 0, 0, 0, 0, name, {}, 0, {}, {},
         LOOM_STRING_ID_INVALID, {}, loom_symbol_ref_t{0, symbol}, &type, 1,
-        &type, 1, nullptr, 0, loom_parameterized_attr_array_empty(), nullptr, 0,
+        /*signature_flags=*/iree_const_byte_span_empty(), &type, 1, nullptr, 0,
+        loom_parameterized_attr_array_empty(), nullptr, 0,
         LOOM_LOCATION_UNKNOWN, &function));
     function_ = function;
     body_ = loom_low_func_def_body(function);
@@ -680,7 +683,8 @@ class LowPlacementStorageTest : public ::testing::Test {
         &domain_, 0, &result_arena_, &storage_origins));
     return loom_low_allocation_placement_build(
         &constraints, &kNoLoops, &domain_, storage_origins, &liveness_, nullptr,
-        0, {}, {}, &result_arena_, &result_arena_, out_table, &preferences);
+        0, nullptr, {}, &result_arena_, &result_arena_, out_table,
+        &preferences);
   }
 
   void ExpectRelations(const loom_low_placement_table_t& table) {

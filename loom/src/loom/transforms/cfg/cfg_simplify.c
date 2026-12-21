@@ -710,7 +710,7 @@ static bool loom_cfg_simplify_op_is_alpha_mergeable(
   if (loom_traits_may_read(traits) || loom_traits_may_write(traits) ||
       loom_traits_has_unique_identity(traits) ||
       loom_traits_are_convergent(traits) ||
-      iree_any_bit_set(traits, LOOM_TRAIT_HINT)) {
+      iree_any_bit_set(traits, LOOM_TRAIT_HINT | LOOM_TRAIT_CONTEXTUAL)) {
     return false;
   }
   return true;
@@ -1760,6 +1760,7 @@ static iree_status_t loom_cfg_simplify_process_cfg_region(
   IREE_RETURN_IF_ERROR(loom_cfg_condition_relation_table_compute(
       state->module, graph, state->fact_table, state->dominance,
       &state->value_domain, &state->value_identities,
+      LOOM_CFG_CONDITION_QUERIES_IR,
       /*anchor_provider=*/NULL, state->analysis_arena, &path_fact_table));
   IREE_RETURN_IF_ERROR(loom_cfg_simplify_thread_fact_known_branches(
       state, structure, &path_fact_table, out_changed));

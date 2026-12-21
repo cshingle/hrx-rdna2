@@ -22,6 +22,8 @@ enum { LOOM_RUNTIME_INPUT_ENCODE_FLAG_ALLOW_SHORT_BUFFER = 1u << 16 };
 
 // Synchronous model-input capabilities, with no model policy or device access.
 // The "input" module exports:
+//   buffer_at(index ordinal, index count, view<[count]xref<vm.buffer>>)
+//       -> buffer
 //   require(i32 condition, buffer diagnostic)
 //   encode(buffer text, i32 flags, i64 capacity)
 //       -> (buffer little_endian_ids, i64 count)
@@ -34,9 +36,11 @@ enum { LOOM_RUNTIME_INPUT_ENCODE_FLAG_ALLOW_SHORT_BUFFER = 1u << 16 };
 // byte buffer plus its live count. ALLOW_SHORT_BUFFER (65536) permits any
 // length from count to capacity in whole ID slots, with unused slots still
 // zeroed. The ID sequence and count are independent of this storage option.
-// A capacity of -1 measures the complete input with the same flags, using
-// fixed scratch and returning an empty ID buffer and the exact count. Other
-// negative capacities are invalid.
+// A capacity of -1 measures the complete input with the same flags, returning
+// an empty ID buffer and the exact count. Other negative capacities are
+// invalid. Measurements, small prefixes, and complete ByteLevel encodes can
+// start with a streaming window. Encoder workspace may grow for text that
+// must be processed together.
 //
 // Tokenizer flags use iree_tokenizer_encode_flags_t.
 // ADD_SPECIAL_TOKENS (4) enables tokenizer-defined framing, and
@@ -64,10 +68,14 @@ enum { LOOM_RUNTIME_INPUT_ENCODE_FLAG_ALLOW_SHORT_BUFFER = 1u << 16 };
 // the vocabulary are rejected. Every call starts fresh decoder state, including
 // tokenizer-defined leading space handling. Callers pass only live IDs,
 // excluding encode's padding. lookup returns -1 for missing vocabulary tokens.
+// buffer_at selects an owning buffer reference from a borrowed read-only
+// selection. The selected storage survives retirement of the input span.
+// An index outside the span fails with OUT_OF_RANGE.
+//
 // require propagates INVALID_ARGUMENT with the source diagnostic when condition
 // is zero. The environment and optional tokenizer are borrowed for the module
-// lifetime. A NULL tokenizer supports cold input validation only;
-// encoding, decoding, and lookup then fail with FAILED_PRECONDITION. No
+// lifetime. buffer_at and require work without a tokenizer.
+// Encoding, decoding, and lookup then fail with FAILED_PRECONDITION. No
 // request bytes are retained after a call. On failure *out_module is NULL.
 iree_status_t loom_runtime_input_module_create(
     iree_vm_environment_t* environment, const iree_tokenizer_t* tokenizer,

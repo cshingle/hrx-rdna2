@@ -174,6 +174,9 @@ typedef enum loom_target_vector_packet_policy_flag_bits_e {
   // result cannot stay live together, let the store retire one group at
   // a time. Keep a unary read in flight within its group.
   LOOM_TARGET_VECTOR_PACKET_POLICY_FLAG_GROUP_NATIVE_READS = 1u << 11,
+  // Prefer a loop of native packets to a large straight-line computation
+  // feeding one store. Independent of read-ahead when capturing a snapshot.
+  LOOM_TARGET_VECTOR_PACKET_POLICY_FLAG_PREFER_NATIVE_STREAMS = 1u << 12,
 } loom_target_vector_packet_policy_flag_bits_t;
 typedef uint16_t loom_target_vector_packet_policy_flags_t;
 
@@ -210,13 +213,19 @@ typedef struct loom_target_vector_packet_policy_t {
   // Prefer conditional memory updates when a loop can preserve a vector
   // without a store, allowing implied guards to skip subsequent updates.
   bool prefer_conditional_stores;
-  // Preferred power-of-two store span for distributed rows, or zero.
+  // Preferred power-of-two span for grouped row and narrowing stores, or zero.
   uint8_t row_store_bytes;
   // Number of shared low address bits at which to stagger workgroup reads.
   uint8_t row_stagger_bits;
   // Optional per-invocation unit limit in this class at full residency.
   uint32_t (*register_unit_limit)(const loom_target_facts_t* target_facts,
                                   uint16_t register_class);
+  // Native carrier width for narrowing directly from a uniform load. It
+  // fits both element types and covers at least one result transfer. Zero
+  // or NULL leaves the partition to the ordinary transfer budget.
+  uint16_t (*conversion_load_lanes)(
+      const loom_low_descriptor_set_t* descriptors, loom_scalar_type_t input,
+      loom_scalar_type_t result);
   // Costly result elements indexed by vector operation ordinal, or NULL.
   // These suppress optional splitting beyond the static component budget.
   const loom_scalar_type_set_t* costly_vector_elements;

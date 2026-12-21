@@ -16,6 +16,7 @@
 #include "iree/testing/gtest.h"
 #include "iree/testing/status_matchers.h"
 #include "iree/vm/buffer.h"
+#include "iree/vm/error.h"
 #include "iree/vm/module_test_util.h"
 #include "iree/vm/sync.h"
 #include "loom/model/card.h"
@@ -70,8 +71,9 @@ class ProgramTest : public ::testing::Test {
     IREE_ASSERT_OK(loom_runtime_input_module_create(environment_, nullptr,
                                                     host_allocator_, &input_));
     const iree_string_view_t roots[] = {
-        IREE_SVL("scalars"), IREE_SVL("references"), IREE_SVL("empty"),
-        IREE_SVL("uppercase")};
+        IREE_SVL("scalars"),     IREE_SVL("references"), IREE_SVL("empty"),
+        IREE_SVL("uppercase"),   IREE_SVL("diagnostic"), IREE_SVL("delayed"),
+        IREE_SVL("select_input")};
     const loom_runtime_sources_t sources = {.base_directory = IREE_SV(".")};
     IREE_ASSERT_OK(loom_runtime_program_allocate(
         target_environment_, environment_, &sources,
@@ -100,7 +102,7 @@ class ProgramTest : public ::testing::Test {
   loomc_target_environment_t* target_environment_ = nullptr;
   // Canonical reference namespace outliving every module and returned value.
   iree_vm_environment_t* environment_ = nullptr;
-  // VM buffer identities used by the host call contract.
+  // Builtin VM identities used by the host call contract.
   iree_vm_ref_types_t vm_types_ = {};
   // HAL identities, with no device or GPU allocation required by these tests.
   iree_hal_vm_types_t hal_types_ = {};
@@ -254,9 +256,8 @@ TEST_F(ProgramTest, ComponentAbiSurvivesCompileLinkLookupAndBinding) {
     const auto result_type = Scalar(IREE_VM_SCALAR_TYPE_I32);
     IREE_ASSERT_OK(Bind(role, {}, {&result_type, 1}));
     iree_vm_variant_t result = {};
-    IREE_ASSERT_OK(iree_vm_invoke(loom_runtime_program_invocation(program_),
-                                  function_, iree_vm_variant_span_empty(),
-                                  {&result, 1}));
+    IREE_ASSERT_OK(loom_runtime_program_invoke(
+        program_, function_, iree_vm_variant_span_empty(), {&result, 1}));
     int32_t value = 0;
     IREE_ASSERT_OK(iree_vm_i32_from_variant(result, &value));
     EXPECT_EQ(value, 7);
@@ -337,9 +338,9 @@ func.def public pure @text_chat_image_limits_v2() -> (i64, i64, i64, i64, i64) {
     };
     IREE_ASSERT_OK(loom_runtime_program_bind_service(program, 1, &binding));
     iree_vm_variant_t results[5] = {};
-    IREE_ASSERT_OK(iree_vm_invoke(loom_runtime_program_invocation(program),
-                                  function, iree_vm_variant_span_empty(),
-                                  {results, IREE_ARRAYSIZE(results)}));
+    IREE_ASSERT_OK(loom_runtime_program_invoke(
+        program, function, iree_vm_variant_span_empty(),
+        {results, IREE_ARRAYSIZE(results)}));
     for (size_t i = 0; i < IREE_ARRAYSIZE(results); ++i) {
       int64_t value = 0;
       IREE_ASSERT_OK(iree_vm_i64_from_variant(results[i], &value));
@@ -473,11 +474,105 @@ TEST(ProgramBindingTest, PreservesDeclaredReferenceMode) {
   }
 }
 
+TEST_F(ProgramTest, OnlyTheDesignatedErrorLeavesTheOrdinaryTuple) {
+  const auto name = IREE_SV("diagnostic");
+  const iree_vm_signature_type_t condition = Scalar(IREE_VM_SCALAR_TYPE_I32);
+  const iree_vm_signature_type_t outputs[] = {Scalar(IREE_VM_SCALAR_TYPE_I64),
+                                              Reference(vm_types_.error),
+                                              Reference(vm_types_.error)};
+  ExpectInvalidContract(Bind(name, {&condition, 1}, {outputs, 3}),
+                        "result count mismatch", "source declares 2");
+  IREE_ASSERT_OK(Bind(name, {&condition, 1}, {outputs, 2}));
+  for (int32_t fail : {0, 1}) {
+    iree_vm_variant_t arguments[] = {iree_vm_variant_from_i32(fail)};
+    iree_vm_variant_t results[] = {iree_vm_variant_from_i32(7),
+                                   iree_vm_variant_from_i32(9)};
+    iree_vm_error_t* raised = nullptr;
+    IREE_ASSERT_OK(
+        iree_vm_invoke(loom_runtime_program_invocation(program_), function_,
+                       iree_vm_variant_span_from_array(arguments),
+                       iree_vm_variant_span_from_array(results), &raised));
+    iree_vm_error_t* problem = raised;
+    if (fail) {
+      ASSERT_NE(raised, nullptr);
+      EXPECT_EQ(results[0].payload, 7u);
+      EXPECT_EQ(results[1].payload, 9u);
+    } else {
+      ASSERT_EQ(raised, nullptr);
+      EXPECT_EQ(results[0].payload, 42u);
+      IREE_ASSERT_OK(iree_vm_error_ptr_from_variant_move(
+          &vm_types_, &results[1], &problem));
+    }
+    EXPECT_EQ(iree_vm_error_code(problem), IREE_STATUS_INVALID_ARGUMENT);
+    iree_vm_error_release(problem);
+  }
+}
+
+TEST_F(ProgramTest, SynchronousBindingRejectsYieldPermission) {
+  IREE_ASSERT_OK(Bind(IREE_SV("empty"), {}, {}));
+  const iree_vm_function_t saved = function_;
+  ExpectInvalidContract(Bind(IREE_SV("delayed"), {}, {}),
+                        "must be synchronous");
+  EXPECT_EQ(std::memcmp(&saved, &function_, sizeof(saved)), 0);
+}
+
+TEST_F(ProgramTest, SelectsAnOwnedBufferFromABorrowedArray) {
+  auto selected = Reference(vm_types_.buffer);
+  auto span = selected;
+  span.kind |= IREE_VM_SIGNATURE_TYPE_SPAN_READ_ONLY;
+  iree_vm_signature_type_t inputs[] = {Scalar(IREE_VM_SCALAR_TYPE_I64),
+                                       Scalar(IREE_VM_SCALAR_TYPE_I64), span};
+  const auto bind = [&] {
+    return Bind(IREE_SV("select_input"), {inputs, 3}, {&selected, 1});
+  };
+  inputs[2] = selected;
+  ExpectInvalidContract(
+      bind(), "host expects single value, source declares read-only span");
+  inputs[2].kind |= IREE_VM_SIGNATURE_TYPE_SPAN_READ_WRITE;
+  ExpectInvalidContract(
+      bind(), "host expects read-write span, source declares read-only span");
+  inputs[2] = span;
+  inputs[2].value.ref = hal_types_.buffer;
+  ExpectInvalidContract(
+      bind(), "expects ref<hal.buffer>, source declares ref<vm.buffer>");
+  inputs[2] = span;
+  IREE_ASSERT_OK(bind());
+
+  iree_vm_buffer_t* second = nullptr;
+  IREE_ASSERT_OK(iree_vm_buffer_create(7, 1, host_allocator_, &second));
+  iree_vm_ref_t cells[] = {iree_vm_ref_null(), iree_vm_buffer_ref_from_ptr_move(
+                                                   &vm_types_, &second)};
+  const iree_vm_typed_span_t items = {
+      .data = cells,
+      .count = 2,
+      .access = IREE_VM_SPAN_ACCESS_READ,
+      .ref_type = vm_types_.buffer,
+  };
+  iree_vm_variant_t result = {};
+  const auto invoke = [&](int64_t ordinal) {
+    iree_vm_variant_t arguments[] = {
+        iree_vm_variant_from_i64(ordinal), iree_vm_variant_from_i64(2),
+        iree_vm_variant_from_span_borrowed(&items)};
+    auto status = loom_runtime_program_invoke(
+        program_, function_, iree_vm_variant_span_from_array(arguments),
+        iree_vm_variant_span_from_ptr(&result, 1));
+    iree_vm_variant_span_reset(iree_vm_variant_span_from_array(arguments));
+    return status;
+  };
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_OUT_OF_RANGE, invoke(2));
+  IREE_ASSERT_OK(invoke(1));
+  iree_vm_ref_reset(&cells[1]);
+  iree_vm_buffer_t* buffer = nullptr;
+  IREE_ASSERT_OK(
+      iree_vm_buffer_ptr_from_variant_borrowed(&vm_types_, result, &buffer));
+  EXPECT_EQ(iree_vm_buffer_length(buffer), 7u);
+  iree_vm_variant_reset(&result);
+}
+
 TEST_F(ProgramTest, BindingDoesNotInvokeSourceAndRemainsCallable) {
   IREE_ASSERT_OK(Bind(IREE_SV("empty"), {}, {}));
   ExpectInvalidContract(
-      iree_vm_invoke(loom_runtime_program_invocation(program_), function_, {},
-                     {}),
+      loom_runtime_program_invoke(program_, function_, {}, {}),
       "binding must not execute");
   const iree_vm_function_t saved = function_;
   IREE_EXPECT_STATUS_IS(IREE_STATUS_NOT_FOUND,
@@ -492,8 +587,8 @@ TEST_F(ProgramTest, StringCodepointImportsUseSharedRuntimeCapability) {
   IREE_ASSERT_OK(Bind(IREE_SV("uppercase"), {types, 1}, {types, 4}));
   iree_vm_variant_t argument = iree_vm_variant_from_i32(0x0390);
   iree_vm_variant_t results[4] = {};
-  IREE_ASSERT_OK(iree_vm_invoke(loom_runtime_program_invocation(program_),
-                                function_, {&argument, 1}, {results, 4}));
+  IREE_ASSERT_OK(loom_runtime_program_invoke(program_, function_,
+                                             {&argument, 1}, {results, 4}));
   const int32_t expected[] = {3, 0x0399, 0x0308, 0x0301};
   for (size_t i = 0; i < IREE_ARRAYSIZE(expected); ++i) {
     int32_t actual = 0;

@@ -124,12 +124,12 @@ RaiseContract = EnumDef(
     "RaiseContract",
     [
         EnumCase(
-            "nothrow",
+            "throws",
             1,
-            doc="No deliberate raise escapes the callable. It can still handle a raise, return an error value, suspend, or fail terminally.",
+            doc="A deliberate raise may escape the callable. Callers must catch it or declare throws themselves.",
         ),
     ],
-    doc="Without a promise, an opaque callee may raise independently of its payload effects.",
+    doc="Omission forbids escaping raises. Local handling, ordinary error values, suspension, and terminal failures are independent.",
 )
 
 ArgumentAccess = EnumDef(
@@ -542,7 +542,7 @@ func_def = Op(
         "func.def @negate(%input: f32) -> (f32) {\n  func.return %input : f32\n}",
         "func.def public device @entry(%a: f32) -> (f32) {\n  func.return %a : f32\n}",
         "func.def public pure @add(%a: f32, %b: f32) -> (f32) {\n  func.return %a : f32\n}",
-        "func.def nothrow @forward(%cause: error) -> (error) {\n  func.return %cause : error\n}",
+        "func.def throws @reject(%cause: error) {\n  scf.throw %cause : error\n}",
         "func.def cold noinline @serializer(%a: f32) -> (f32) {\n  func.return %a : f32\n}",
     ],
 )
@@ -592,7 +592,7 @@ func_decl = Op(
         "func.decl hot inline @tiny(%a: f32) -> (f32)",
         'func.decl public import("hal") @hal_buffer_view_create(%a: i32) -> (i64)',
         'func.decl import("hal", "buffer_view.create") @hal_buffer_view_create(%a: i32) -> (i64)',
-        'func.decl import("trace") nothrow @complete(%id: i64)',
+        'func.decl import("request") throws @prepare(%id: i64)',
     ],
 )
 
@@ -617,6 +617,7 @@ func_call = Op(
         AttrDef("effect_contract", "enum", enum_def=EffectContract, optional=True),
         AttrDef("temperature", "enum", enum_def=Temperature, optional=True),
         AttrDef("inline_policy", "enum", enum_def=InlinePolicyAttr, optional=True),
+        AttrDef("result_flags", "bytes", optional=True, doc="Explicit roles, in result order. A raised error identifies the outcome of the call."),
     ],
     results=[Result("results", ANY, variadic=True)],
     traits=[UNKNOWN_EFFECTS],
@@ -628,6 +629,7 @@ func_call = Op(
             effect_contract="effect_contract",
             temperature="temperature",
             inline_policy="inline_policy",
+            result_flags="result_flags",
             kind=CallLikeKind.SEMANTIC,
         ),
     ],

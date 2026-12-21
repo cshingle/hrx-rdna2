@@ -6,13 +6,49 @@
 
 #include "loom/ops/callable_effects.h"
 
-#include <string.h>
-
 #include "loom/ir/context.h"
 #include "loom/ir/module.h"
+#include "loom/ops/error/ops.h"
 #include "loom/ops/op_defs.h"
 #include "loom/ops/scf/ops.h"
 #include "loom/ops/template/ops.h"
+
+bool loom_error_has_nonempty_origin(const loom_module_t* module,
+                                    loom_value_id_t value_id) {
+  const loom_value_t* value = loom_module_value(module, value_id);
+  if (!loom_value_is_block_arg(value)) {
+    const loom_op_t* producer = loom_value_def_op(value);
+    return loom_error_constant_isa(producer) ||
+           loom_error_require_isa(producer);
+  }
+  const loom_block_t* block = loom_value_def_block(value);
+  const loom_region_t* region = block->parent_region;
+  return block->region_index == 0 && loom_scf_try_isa(region->parent_op) &&
+         region == loom_scf_try_handler(region->parent_op);
+}
+
+uint16_t loom_callable_return_only_raised(const loom_module_t* module,
+                                          loom_func_like_t function,
+                                          const loom_op_t* exit) {
+  const uint16_t raised = loom_func_like_raised_result(function);
+  if (raised == UINT16_MAX) {
+    return UINT16_MAX;
+  }
+  const loom_value_id_t* values = loom_op_const_operands(exit);
+  if (loom_error_has_nonempty_origin(module, values[raised])) {
+    return raised;
+  }
+  // Verification pairs inactive fields with a nonempty cause. A single
+  // inactive field rules out success for the whole tuple.
+  for (uint16_t i = 0; i < exit->operand_count; ++i) {
+    const loom_value_t* value = loom_module_value(module, values[i]);
+    if (!loom_value_is_block_arg(value) &&
+        loom_error_poison_isa(loom_value_def_op(value))) {
+      return raised;
+    }
+  }
+  return UINT16_MAX;
+}
 
 bool loom_callable_effects_may_access_memory(loom_func_like_t function) {
   if (!loom_func_like_isa(function)) {
@@ -133,110 +169,56 @@ loom_callable_effect_contract_t loom_callable_effects_callee_contract(
 
 bool loom_callable_effects_may_raise(const loom_module_t* module,
                                      const loom_op_t* op) {
-  const loom_call_like_t call = loom_call_like_const_cast(module, op);
-  if (!loom_call_like_isa(call)) {
-    // Before selection only a family-wide promise can rule out a raise.
-    return !loom_template_apply_isa(op) ||
-           !loom_func_like_nothrow_promise(
-               module, loom_callable_effects_resolve(
-                           module, loom_template_apply_family(op)));
+  loom_symbol_ref_t callee;
+  if (loom_template_apply_isa(op)) {
+    callee = loom_template_apply_family(op);
+  } else {
+    const loom_call_like_t call = loom_call_like_const_cast(module, op);
+    if (!loom_call_like_isa(call) ||
+        loom_call_like_kind(call) == LOOM_CALL_LIKE_KIND_LOW_INTERNAL ||
+        loom_call_like_kind(call) == LOOM_CALL_LIKE_KIND_LOW_INVOKE) {
+      return false;
+    }
+    callee = loom_call_like_callee(call);
   }
-  if (loom_call_like_kind(call) == LOOM_CALL_LIKE_KIND_LOW_INTERNAL ||
-      loom_call_like_kind(call) == LOOM_CALL_LIKE_KIND_LOW_INVOKE) {
-    // Ordinary Low calls have no exceptional successor.
-    return false;
+  const loom_func_like_t boundary = loom_func_like_raise_boundary(
+      module, loom_callable_effects_resolve(module, callee));
+  return !loom_func_like_isa(boundary) ||
+         loom_func_like_declares_throws(boundary);
+}
+
+void loom_callable_effects_bind(loom_module_t* module, loom_op_t* op) {
+  const loom_trait_flags_t previous = op->traits;
+  loom_op_refresh_effective_traits(module, op);
+  if (op->traits != previous) {
+    loom_module_update_op_direct_summaries(module, op, previous, op->traits);
   }
-  const loom_func_like_t function =
-      loom_callable_effects_resolve(module, loom_call_like_callee(call));
-  if (loom_func_like_nothrow_promise(module, function)) {
-    return false;
-  }
-  // Unknown calls contribute writes. Throws, scopes, and qualified calls
-  // without a proof contribute observable effects. Only use a completed
-  // body after its summaries have been counted. Text assembly records the
-  // summaries in bulk, and a recursive builder can still have an open body.
-  const loom_region_t* body = loom_func_like_body(function);
-  if (!body || body->block_count != 1) {
-    return true;
-  }
-  const loom_op_t* exit = loom_region_const_entry_block(body)->last_op;
-  return !exit ||
-         !iree_any_bit_set(exit->flags, LOOM_OP_FLAG_SUMMARIES_COUNTED) ||
-         exit->kind != function.vtable->return_terminator ||
-         loom_region_has_write_effects(body) ||
-         loom_region_has_observable_effects(body);
 }
 
 typedef struct loom_callable_binding_t {
-  // Next pending site or site waiting for the same callee.
+  // Next provisional application.
   struct loom_callable_binding_t* next;
-  // Enclosing symbol, whose defining op may still be under construction.
-  loom_symbol_id_t owner;
-  // Application with a provisional control effect.
+  // Site whose final control effect depends only on the callee's header.
   loom_op_t* op;
 } loom_callable_binding_t;
 
 iree_status_t loom_callable_bindings_record(loom_callable_bindings_t* bindings,
-                                            loom_symbol_id_t owner,
                                             loom_op_t* op) {
   loom_callable_binding_t* site = NULL;
   IREE_RETURN_IF_ERROR(
       iree_arena_allocate(bindings->arena, sizeof(*site), (void**)&site));
-  *site = (loom_callable_binding_t){
-      .next = bindings->pending, .owner = owner, .op = op};
+  *site = (loom_callable_binding_t){.next = bindings->pending, .op = op};
   bindings->pending = site;
   return iree_ok_status();
 }
 
-iree_status_t loom_callable_bindings_finish(loom_callable_bindings_t* bindings,
-                                            loom_module_t* module) {
-  // Only allocate the inverse index when one provisional call depends on
-  // an observable body. Dropping the last effect in that body wakes all of
-  // its waiting sites. Each site can wait at most once.
-  loom_callable_binding_t** waiting = NULL;
+void loom_callable_bindings_finish(loom_callable_bindings_t* bindings,
+                                   loom_module_t* module) {
   while (bindings->pending) {
     loom_callable_binding_t* site = bindings->pending;
     bindings->pending = site->next;
-    const loom_call_like_t call = loom_call_like_cast(module, site->op);
-    const loom_symbol_ref_t callee = loom_call_like_callee(call);
-    const loom_func_like_t function =
-        loom_callable_effects_resolve(module, callee);
-    if (loom_region_has_observable_effects(loom_func_like_body(function)) &&
-        !loom_func_like_nothrow_promise(module, function)) {
-      if (!waiting) {
-        IREE_RETURN_IF_ERROR(
-            iree_arena_allocate_array(bindings->arena, module->symbols.count,
-                                      sizeof(*waiting), (void**)&waiting));
-        memset(waiting, 0, module->symbols.count * sizeof(*waiting));
-      }
-      site->next = waiting[callee.symbol_id];
-      waiting[callee.symbol_id] = site;
-      continue;
-    }
-    const loom_trait_flags_t previous = site->op->traits;
-    loom_op_refresh_effective_traits(module, site->op);
-    if (site->op->traits == previous) {
-      continue;
-    }
-    loom_module_update_op_direct_summaries(module, site->op, previous,
-                                           site->op->traits);
-    const loom_symbol_id_t id = site->owner;
-    if (!waiting || id == LOOM_SYMBOL_ID_INVALID || !waiting[id]) {
-      continue;
-    }
-    const loom_func_like_t owner =
-        loom_func_like_cast(module, module->symbols.entries[id].defining_op);
-    if (loom_region_has_observable_effects(loom_func_like_body(owner))) {
-      continue;
-    }
-    while (waiting[id]) {
-      loom_callable_binding_t* ready = waiting[id];
-      waiting[id] = ready->next;
-      ready->next = bindings->pending;
-      bindings->pending = ready;
-    }
+    loom_callable_effects_bind(module, site->op);
   }
-  return iree_ok_status();
 }
 
 bool loom_callable_effects_contract_satisfies(

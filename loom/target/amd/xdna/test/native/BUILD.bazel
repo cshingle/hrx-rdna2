@@ -70,6 +70,7 @@ _VM_REFERENCE_COMPATIBLE_WITH = loom_config_compatible_with([
         execution_profiles = [XDNA_PORTABLE_HARDWARE_PROFILE],
     )
     for name in [
+        "composite_records",
         "core_links",
         "dma_columns",
         "dma_round_trip",
@@ -88,9 +89,7 @@ _VM_REFERENCE_COMPATIBLE_WITH = loom_config_compatible_with([
         "matrix_tile_update",
         "packed_float_remainder",
         "scalar_conversion",
-        "segmented_streams",
-        "serial_streams",
-        "source_owned_accumulation",
+        "staged_bindings",
         "strided_records",
         "vector_lanes",
         "vector_slices",
@@ -98,6 +97,24 @@ _VM_REFERENCE_COMPATIBLE_WITH = loom_config_compatible_with([
         "word_extrema",
     ]
 ]
+
+loom_test(
+    name = "source_owned_accumulation_execution_test",
+    srcs = ["source_owned_accumulation.loom"],
+    benchmark_smoke = False,
+    execution_profiles = [XDNA_PORTABLE_HARDWARE_PROFILE],
+    workloads = {
+        "default": {},
+        "positions": {
+            "case": "mask_counts",
+            "config": {"sum_positions": "true"},
+        },
+        "runs": {
+            "case": "mask_counts",
+            "config": {"count_runs": "true"},
+        },
+    },
+)
 
 [
     loom_test(
@@ -115,6 +132,28 @@ _VM_REFERENCE_COMPATIBLE_WITH = loom_config_compatible_with([
         "streamed_offsets",
     ]
 ]
+
+loom_test(
+    name = "segmented_streams_execution_test",
+    srcs = ["segmented_streams.loom"],
+    benchmark_smoke = False,
+    execution_profiles = [XDNA_PORTABLE_HARDWARE_PROFILE],
+    workloads = {
+        "optional": {"config": {"optional": "true"}},
+        "positive": {},
+    },
+)
+
+loom_test(
+    name = "active_streams_execution_test",
+    srcs = ["active_streams.loom"],
+    benchmark_smoke = False,
+    execution_profiles = [XDNA_PORTABLE_HARDWARE_PROFILE],
+    workloads = {
+        "packed": {},
+        "pitched": {"config": {"bands": "3"}},
+    },
+)
 
 loom_test(
     name = "indexed_multicast_execution_test",
@@ -208,8 +247,30 @@ _XDNA_TWO_COLUMN_PROFILE = xdna_hardware_profile(
 )
 
 loom_test(
+    name = "cascade_execution_test",
+    srcs = ["cascade.loom"],
+    benchmark_smoke = False,
+    execution_profiles = [_XDNA_TWO_COLUMN_PROFILE],
+    target_compatible_with = loom_config_compatible_with(["//loom/config/emit:aie4_elf"]),
+)
+
+loom_test(
+    name = "independent_scatters_execution_test",
+    srcs = ["independent_scatters.loom"],
+    benchmark_smoke = False,
+    execution_profiles = [_XDNA_TWO_COLUMN_PROFILE],
+)
+
+loom_test(
     name = "matrix_partition_execution_test",
     srcs = ["matrix_partition.loom"],
+    benchmark_smoke = False,
+    execution_profiles = [_XDNA_TWO_COLUMN_PROFILE],
+)
+
+loom_test(
+    name = "serial_streams_execution_test",
+    srcs = ["serial_streams.loom"],
     benchmark_smoke = False,
     execution_profiles = [_XDNA_TWO_COLUMN_PROFILE],
 )
@@ -241,6 +302,7 @@ loom_test(
     )],
     workloads = {
         "full_pool_gather": {"config": {"segments": "16"}},
+        "queued_gather": {"config": {"segments": "24"}},
         "short_gather": {},
         "single_pass": {"config": {"panel_words": "48"}},
     },

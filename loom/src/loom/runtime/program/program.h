@@ -34,7 +34,8 @@ typedef struct loom_runtime_program_binding_t {
   iree_string_view_t name;
   // Source-ordered argument types supplied by the host caller.
   iree_vm_signature_type_span_t arguments;
-  // Source-ordered result types consumed by the host caller.
+  // Ordinary results in source order. The VM delivers any raised error to
+  // a separate receiver. An error returned as data stays in this span.
   iree_vm_signature_type_span_t results;
   // Borrowed destination for the process-bound function on successful binding.
   iree_vm_function_t* function;
@@ -127,6 +128,11 @@ iree_status_t loom_runtime_program_lookup_service_signature(
     loom_runtime_program_t* program, iree_string_view_t role,
     iree_vm_module_signature_t* out_signature);
 
+// Number of results the host binds and receives. The module signature also
+// includes any designated raise, which has its own receiver.
+iree_host_size_t loom_runtime_program_host_result_count(
+    iree_vm_module_signature_t signature);
+
 // Resolves an exact authored export without invoking it.
 iree_status_t loom_runtime_program_lookup(loom_runtime_program_t* program,
                                           iree_string_view_t name,
@@ -159,6 +165,14 @@ iree_status_t loom_runtime_program_bind(
 iree_status_t loom_runtime_program_bind_service(
     loom_runtime_program_t* program, iree_host_size_t binding_count,
     const loom_runtime_program_binding_t* bindings);
+
+// Runs a model entry using the program's serialized invocation. Consumes an
+// uncaught raise as the returned C status at this host boundary. A service
+// that handles raises separately can invoke through the borrowed VM below.
+iree_status_t loom_runtime_program_invoke(loom_runtime_program_t* program,
+                                          iree_vm_function_t function,
+                                          iree_vm_variant_span_t arguments,
+                                          iree_vm_variant_span_t results);
 
 // Borrowed process and invocation for ordinary VM lookup/invoke APIs. Calls
 // using this invocation are serialized by its owner; sessions are plain data.

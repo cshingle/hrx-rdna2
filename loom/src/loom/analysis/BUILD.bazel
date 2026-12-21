@@ -18,9 +18,12 @@ loom_cc_library(
     hdrs = ["error_flow.h"],
     deps = [
         "//loom/src/loom/ops:callable_effects",
+        "//loom/src/loom/ops:core_type_builders",
         "//loom/src/loom/ops:op_defs",
+        "//loom/src/loom/ops/error:op_defs",
         "//loom/src/loom/ops/scf:op_defs",
         "//loom/src/loom/util:call_graph",
+        "//runtime/src/iree/base",
     ],
 )
 
@@ -987,12 +990,10 @@ loom_cc_test(
 loom_cc_library(
     name = "vector_memory_footprint",
     srcs = [
-        "memory_root_bounds.c",
         "vector_memory_footprint.c",
         "vector_memory_mask_bounds.c",
     ],
     hdrs = [
-        "memory_root_bounds.h",
         "vector_memory_footprint.h",
         "vector_memory_mask_bounds.h",
     ],

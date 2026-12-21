@@ -376,14 +376,6 @@ enum {
   LOOM_AMDGPU_VECTOR_CONVERSION_KIND_FULL_64_RESULT = 1u << 3,
 };
 
-static bool loom_amdgpu_vector_conversion_can_use_packed_i8_permute(
-    const loom_amdgpu_vector_storage_t* result_storage) {
-  return result_storage->kind ==
-             LOOM_AMDGPU_VECTOR_STORAGE_KIND_PACKED_INTEGER &&
-         result_storage->element_bit_count == 8 &&
-         result_storage->element_count == result_storage->register_count * 4u;
-}
-
 static const loom_amdgpu_vector_conversion_kind_t kAmdgpuVectorConversionKindByStorage
     [LOOM_AMDGPU_VECTOR_STORAGE_KIND_COUNT_]
     [LOOM_AMDGPU_VECTOR_STORAGE_KIND_COUNT_] = {
@@ -679,10 +671,10 @@ static bool loom_amdgpu_select_vector_conversion_plan_for_op(
     return false;
   }
 
-  loom_amdgpu_byte_permute_plan_t packed_i8_permute = {0};
-  if (loom_amdgpu_vector_conversion_can_use_packed_i8_permute(
-          &result_storage)) {
-    loom_amdgpu_select_byte_permute_plan(descriptor_set, &packed_i8_permute);
+  loom_amdgpu_byte_permute_plan_t permute = {0};
+  if (result_storage.kind == LOOM_AMDGPU_VECTOR_STORAGE_KIND_PACKED_INTEGER &&
+      result_storage.element_count > 1u) {
+    loom_amdgpu_select_byte_permute_plan(descriptor_set, &permute);
   }
 
   *out_plan = (loom_amdgpu_vector_conversion_plan_t){
@@ -701,7 +693,7 @@ static bool loom_amdgpu_select_vector_conversion_plan_for_op(
           kind == LOOM_AMDGPU_VECTOR_CONVERSION_KIND_PACKED_U8_TO_F32
               ? LOOM_AMDGPU_DESCRIPTOR_REF_NONE
               : convert_descriptor_ref,
-      .byte_permute = packed_i8_permute,
+      .byte_permute = permute,
       .sign_extend_source = sign_extend_source,
       .consume_full_source_lane = iree_all_bits_set(
           lane_rule->flags,
@@ -936,60 +928,202 @@ static iree_status_t loom_amdgpu_lower_vector_conversion_packed_u8_to_f32(
       context, source_op, plan->result, lanes, plan->result_register_count);
 }
 
+// Selectors 0..3 read SRC1 and 4..7 read SRC0. Selector 12 supplies a
+// zero byte, including padding in a partial destination word.
+static uint32_t loom_amdgpu_pad_permute_selector(uint32_t selector,
+                                                 uint32_t bytes) {
+  const uint32_t mask = UINT32_MAX >> (8u * (4u - bytes));
+  return (selector & mask) | (0x0C0C0C0Cu & ~mask);
+}
+
+// Take the low byte of each halfword from SRC0 followed by SRC1.
+static uint32_t loom_amdgpu_halfword_byte_selector(uint32_t count) {
+  return loom_amdgpu_pad_permute_selector(0x02000604u, count);
+}
+
+// Four lanes occupy one byte-packed word and two halfword-packed words.
+// A short group may have only one word on both sides of the conversion.
+static iree_status_t loom_amdgpu_repack_integer_words(
+    loom_low_lower_context_t* context, const loom_op_t* source_op,
+    const loom_amdgpu_vector_conversion_plan_t* plan,
+    loom_amdgpu_byte_permute_emitter_t* emitter, loom_value_id_t low_source,
+    loom_type_t source_lane_type, loom_type_t lane_type,
+    loom_value_id_t* results) {
+  uint32_t source_index = 0;
+  uint32_t result_index = 0;
+  for (uint32_t i = 0; i < plan->lane_count; i += 4u) {
+    const uint32_t count = iree_min(4u, plan->lane_count - i);
+    const uint32_t word_count = (count * plan->source_bit_count + 31u) / 32u;
+    loom_value_id_t words[2];
+    for (uint32_t j = 0; j < word_count; ++j) {
+      loom_value_id_t word;
+      IREE_RETURN_IF_ERROR(loom_amdgpu_extract_low_register_unit(
+          context, source_op, low_source, plan->source_register_count,
+          source_index++, source_lane_type, &word));
+      IREE_RETURN_IF_ERROR(loom_amdgpu_materialize_low_vgpr_b32(
+          context, source_op, word, &words[j]));
+    }
+    if (plan->result_bit_count == 8) {
+      // Take the low byte of both halfwords in each source word.
+      IREE_RETURN_IF_ERROR(loom_amdgpu_byte_permute_emitter_emit(
+          context, source_op, emitter, words[0], words[word_count - 1u],
+          loom_amdgpu_halfword_byte_selector(count), lane_type,
+          &results[result_index++]));
+    } else {
+      // Selectors 8..11 replicate the sign of bytes 1, 3, 5 and 7.
+      // Shifting SRC0 by one byte exposes the signs of the even lanes
+      // at 5 and 7 while SRC1 supplies the odd signs and all payloads.
+      loom_value_id_t even_signs = words[0];
+      if (plan->sign_extend_source) {
+        IREE_RETURN_IF_ERROR(loom_amdgpu_emit_vgpr_shift(
+            context, source_op, LOOM_AMDGPU_DESCRIPTOR_REF_V_LSHLREV_B32_LIT,
+            8u, words[0], lane_type, &even_signs));
+      }
+      const uint32_t selectors[2] = {
+          plan->sign_extend_source ? 0x08010A00u : 0x0C010C00u,
+          plan->sign_extend_source ? 0x09030B02u : 0x0C030C02u,
+      };
+      for (uint32_t j = 0; j < count; j += 2u) {
+        const uint32_t bytes = 2u * iree_min(2u, count - j);
+        IREE_RETURN_IF_ERROR(loom_amdgpu_byte_permute_emitter_emit(
+            context, source_op, emitter, even_signs, words[0],
+            loom_amdgpu_pad_permute_selector(selectors[j / 2u], bytes),
+            lane_type, &results[result_index++]));
+      }
+    }
+  }
+  return iree_ok_status();
+}
+
+// Form complete pairs in SGPRs. A byte result drops the high bytes with
+// one permutation. A third, unpaired input already has its byte in place.
+static iree_status_t loom_amdgpu_pack_scalar_pairs(
+    loom_low_lower_context_t* context, const loom_op_t* source_op,
+    loom_amdgpu_byte_permute_emitter_t* emitter, loom_type_t scalar_type,
+    loom_type_t vector_type, uint32_t result_bits, loom_value_id_t* lanes,
+    uint32_t count, loom_value_id_t* out_word) {
+  for (uint32_t i = 0; i + 1u < count; i += 2u) {
+    IREE_RETURN_IF_ERROR(loom_amdgpu_emit_binary(
+        context, source_op, LOOM_AMDGPU_DESCRIPTOR_REF_S_PACK_LL_B32_B16,
+        lanes[i], lanes[i + 1u], scalar_type, &lanes[i]));
+  }
+  if (result_bits == 16) {
+    *out_word = lanes[0];
+    return iree_ok_status();
+  }
+  // The permute can read one distinct scalar word in addition to the
+  // selector. A short pair uses the same word twice.
+  loom_value_id_t high = lanes[0];
+  if (count > 2u) {
+    IREE_RETURN_IF_ERROR(loom_amdgpu_materialize_low_vgpr_b32(
+        context, source_op, lanes[2], &high));
+  }
+  return loom_amdgpu_byte_permute_emitter_emit(
+      context, source_op, emitter, lanes[0], high,
+      loom_amdgpu_halfword_byte_selector(count), vector_type, out_word);
+}
+
+// Transfer packed scalar words in native store groups. One large cross-bank
+// concat pins all of its scalar inputs until the entire tuple is ready.
+static iree_status_t loom_amdgpu_transfer_packed_words(
+    loom_low_lower_context_t* context, const loom_op_t* source_op,
+    loom_value_id_t result, loom_type_t lane_type, loom_value_id_t* words,
+    uint32_t count) {
+  uint32_t groups = 0;
+  for (uint32_t i = 0; i < count; i += LOOM_AMDGPU_MAX_MEMORY_32BIT_LANES) {
+    const uint32_t width =
+        iree_min(count - i, LOOM_AMDGPU_MAX_MEMORY_32BIT_LANES);
+    loom_value_id_t group;
+    if (width == 1) {
+      IREE_RETURN_IF_ERROR(loom_amdgpu_materialize_low_vgpr_b32(
+          context, source_op, words[i], &group));
+    } else {
+      IREE_RETURN_IF_ERROR(loom_amdgpu_build_low_register_range(
+          context, source_op, words + i, width,
+          loom_low_register_carrier_type_with_unit_count(lane_type, width),
+          &group));
+    }
+    words[groups++] = group;
+  }
+  return loom_amdgpu_bind_low_register_range(context, source_op, result, words,
+                                             groups);
+}
+
 static iree_status_t loom_amdgpu_lower_vector_conversion_packed_result(
     loom_low_lower_context_t* context, const loom_op_t* source_op,
     const loom_amdgpu_vector_conversion_plan_t* plan,
     loom_value_id_t low_source, loom_type_t source_lane_type,
     loom_type_t lane_type) {
+  loom_value_id_t result_registers[LOOM_AMDGPU_MAX_PACKED_32BIT_REGISTERS];
+  loom_amdgpu_byte_permute_emitter_t emitter;
   if (plan->byte_permute.kind != LOOM_AMDGPU_BYTE_PERMUTE_KIND_NONE) {
-    loom_value_id_t converted_lanes[LOOM_AMDGPU_MAX_PACKED_I8_LANES];
-    for (uint32_t i = 0; i < plan->lane_count; ++i) {
-      loom_value_id_t source_lane = LOOM_VALUE_ID_INVALID;
-      IREE_RETURN_IF_ERROR(loom_amdgpu_extract_vector_conversion_lane(
-          context, source_op, plan, low_source, i, source_lane_type, lane_type,
-          &source_lane));
-      IREE_RETURN_IF_ERROR(loom_amdgpu_convert_vector_conversion_lane(
-          context, source_op, plan, source_lane, lane_type,
-          &converted_lanes[i]));
-      IREE_RETURN_IF_ERROR(loom_amdgpu_materialize_low_vgpr_b32(
-          context, source_op, converted_lanes[i], &converted_lanes[i]));
+    IREE_RETURN_IF_ERROR(loom_amdgpu_byte_permute_emitter_initialize(
+        context, &plan->byte_permute, &emitter));
+    if (plan->kind ==
+        LOOM_AMDGPU_VECTOR_CONVERSION_KIND_PACKED_INTEGER_TO_PACKED_INTEGER) {
+      IREE_RETURN_IF_ERROR(loom_amdgpu_repack_integer_words(
+          context, source_op, plan, &emitter, low_source, source_lane_type,
+          lane_type, result_registers));
+      return loom_amdgpu_bind_low_register_range(context, source_op,
+                                                 plan->result, result_registers,
+                                                 plan->result_register_count);
     }
-
-    loom_value_id_t result_registers[LOOM_AMDGPU_MAX_PACKED_32BIT_REGISTERS];
-    IREE_RETURN_IF_ERROR(loom_amdgpu_pack_i8_lanes_with_permute(
-        context, source_op, &plan->byte_permute, converted_lanes,
-        plan->lane_count, lane_type, result_registers));
-    return loom_amdgpu_bind_low_register_range(context, source_op, plan->result,
-                                               result_registers,
-                                               plan->result_register_count);
   }
 
-  loom_value_id_t result_registers[LOOM_AMDGPU_MAX_PACKED_32BIT_REGISTERS];
-  const uint32_t lanes_per_register = 32u / plan->result_bit_count;
-  for (uint32_t register_index = 0;
-       register_index < plan->result_register_count; ++register_index) {
-    loom_value_id_t packed = LOOM_VALUE_ID_INVALID;
-    const uint32_t lane_base = register_index * lanes_per_register;
-    for (uint32_t register_lane = 0; register_lane < lanes_per_register;
-         ++register_lane) {
-      const uint32_t lane_index = lane_base + register_lane;
-      if (lane_index >= plan->lane_count) {
-        break;
-      }
-      loom_value_id_t source_lane = LOOM_VALUE_ID_INVALID;
+  const bool pack_scalar =
+      plan->byte_permute.kind != LOOM_AMDGPU_BYTE_PERMUTE_KIND_NONE &&
+      plan->convert_descriptor_ref == LOOM_AMDGPU_DESCRIPTOR_REF_NONE &&
+      loom_low_register_type_class_id(source_lane_type) ==
+          LOOM_AMDGPU_REG_CLASS_ID_SGPR;
+  if (pack_scalar) {
+    // CDNA has one scalar source on the constant bus, used for the low
+    // pair. RDNA can encode a literal selector alongside the scalar data.
+    emitter.selector_type = lane_type;
+  }
+  const uint32_t lanes_per_word = 32u / plan->result_bit_count;
+  for (uint32_t i = 0; i < plan->result_register_count; ++i) {
+    const uint32_t first = i * lanes_per_word;
+    const uint32_t count = iree_min(plan->lane_count - first, lanes_per_word);
+    const bool scalar_pairs = pack_scalar && count > 1u;
+    loom_value_id_t lanes[LOOM_AMDGPU_PACKED_I8_LANES_PER_REGISTER];
+    for (uint32_t j = 0; j < count; ++j) {
+      loom_value_id_t lane = LOOM_VALUE_ID_INVALID;
       IREE_RETURN_IF_ERROR(loom_amdgpu_extract_vector_conversion_lane(
-          context, source_op, plan, low_source, lane_index, source_lane_type,
-          lane_type, &source_lane));
-      loom_value_id_t converted_lane = LOOM_VALUE_ID_INVALID;
-      IREE_RETURN_IF_ERROR(loom_amdgpu_convert_vector_conversion_lane(
-          context, source_op, plan, source_lane, lane_type, &converted_lane));
-      IREE_RETURN_IF_ERROR(loom_amdgpu_materialize_low_vgpr_b32(
-          context, source_op, converted_lane, &converted_lane));
-      IREE_RETURN_IF_ERROR(loom_amdgpu_pack_lane_bits_into_register(
-          context, source_op, converted_lane, plan->result_bit_count,
-          register_lane * plan->result_bit_count, lane_type, &packed));
+          context, source_op, plan, low_source, first + j, source_lane_type,
+          lane_type, &lane));
+      if (scalar_pairs) {
+        lanes[j] = lane;
+      } else {
+        IREE_RETURN_IF_ERROR(loom_amdgpu_convert_vector_conversion_lane(
+            context, source_op, plan, lane, lane_type, &lane));
+        IREE_RETURN_IF_ERROR(loom_amdgpu_materialize_low_vgpr_b32(
+            context, source_op, lane, &lanes[j]));
+      }
     }
-    result_registers[register_index] = packed;
+    if (scalar_pairs) {
+      IREE_RETURN_IF_ERROR(loom_amdgpu_pack_scalar_pairs(
+          context, source_op, &emitter, source_lane_type, lane_type,
+          plan->result_bit_count, lanes, count, &result_registers[i]));
+    } else if (plan->byte_permute.kind != LOOM_AMDGPU_BYTE_PERMUTE_KIND_NONE &&
+               count > 1u) {
+      IREE_RETURN_IF_ERROR(loom_amdgpu_pack_word_with_permute(
+          context, source_op, &emitter, lanes, plan->result_bit_count, count,
+          lane_type, &result_registers[i]));
+    } else {
+      // Leave unused bits of the last register zero.
+      loom_value_id_t packed = LOOM_VALUE_ID_INVALID;
+      for (uint32_t j = 0; j < count; ++j) {
+        IREE_RETURN_IF_ERROR(loom_amdgpu_pack_lane_bits_into_register(
+            context, source_op, lanes[j], plan->result_bit_count,
+            j * plan->result_bit_count, lane_type, &packed));
+      }
+      result_registers[i] = packed;
+    }
+  }
+  if (pack_scalar && plan->result_bit_count == 16) {
+    return loom_amdgpu_transfer_packed_words(context, source_op, plan->result,
+                                             lane_type, result_registers,
+                                             plan->result_register_count);
   }
   return loom_amdgpu_bind_low_register_range(context, source_op, plan->result,
                                              result_registers,

@@ -83,6 +83,8 @@ typedef struct loom_low_emission_frame_options_t {
   loom_low_schedule_diagnostic_flags_t schedule_diagnostic_flags;
   // Schedule retention requested by the final instruction emitter.
   loom_low_schedule_flags_t schedule_flags;
+  // Repair-owned loop latches using source order and whole update payloads.
+  iree_bitmap_t ordered_latches;
   // Allocation retention requested by downstream target planning.
   loom_low_allocation_flags_t allocation_flags;
   // Whether the current function snapshot contains traffic introduced by an
@@ -210,17 +212,18 @@ typedef iree_status_t (*loom_low_emission_frame_lower_spill_traffic_fn_t)(
     iree_diagnostic_emitter_t emitter, iree_arena_allocator_t* arena,
     loom_low_emission_frame_lower_spill_traffic_result_t* out_result);
 
-// Target callback that validates the accepted final spill-free frame after
-// target-independent packet addressability has already been checked.
+// Target callback for restrictions that depend on the final spill-free frame.
+// Register allocation already enforces every operand's low-subset bound.
 typedef iree_status_t (*loom_low_emission_frame_validate_fn_t)(
     void* user_data, const loom_low_emission_frame_t* frame,
     iree_arena_allocator_t* arena, bool* out_accepted);
 
 typedef enum loom_low_spill_schedule_policy_e {
   LOOM_LOW_SPILL_SCHEDULE_NONE = 0,
-  // Keep the issue model and change only reordered blocks whose original
-  // register pressure fit their budgets. Accept only a spill-free trial.
-  LOOM_LOW_SPILL_SCHEDULE_FITTING_BLOCKS,
+  // Keep the issue model and try dependency-ready source order for local
+  // spills in blocks that fit or return a loop's sole backedge payload.
+  // Accept a spill-free trial, or a cheaper plan for whole loop updates.
+  LOOM_LOW_SPILL_SCHEDULE_LOCAL_SPILLS,
   // Compare one alternate order before mutating the IR for that allocation.
   // On initial unspillable bank overflow, accept a spill-free pressure order
   // before recreating any producers. Otherwise preserve the original repair.
@@ -286,12 +289,12 @@ iree_status_t loom_low_emission_frame_build(
 // Like loom_low_emission_frame_build, this path synthesizes allocation and
 // admits only absent or virtual allocation modes. It rejects assigned or fixed
 // modes before spill lowering or other IR mutation.
-// Materialization, final addressability, and final-frame validation diagnostics
-// return OK with |out_accepted| false. Allocation diagnostics may return a
-// partial frame containing the schedule and allocation failure table for
-// reporting; later emission stages have not validated that frame. A diagnostic
-// emitter is optional and does not control the semantic result. Both option
-// structures are required compiler-owned inputs.
+// Materialization and final-frame validation diagnostics return OK with
+// |out_accepted| false. Allocation diagnostics may return a partial frame
+// containing the schedule and allocation failure table for reporting. Later
+// emission stages have not validated that frame. A diagnostic emitter is
+// optional and does not control the semantic result. Both option structures
+// are required compiler-owned inputs.
 iree_status_t loom_low_emission_frame_build_spill_free(
     loom_module_t* module, loom_op_t* low_func_op,
     const loom_low_emission_frame_options_t* frame_options,

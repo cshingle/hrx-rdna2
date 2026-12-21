@@ -25,7 +25,8 @@ func.def inline @scan_bits(%value: i64, %width: index) -> (i64, i64, i64) {
   func.return %leading, %trailing, %population : i64, i64, i64
 }
 
-func.def @bit_counts_i8(%input: buffer, %output: buffer) {
+func.def @bit_counts_i8(%input_buffer: buffer, %output_buffer: buffer) {
+  %input, %output = buffer.assume.noalias %input_buffer, %output_buffer : buffer, buffer
   %base = index.constant 0 : offset
   %source = buffer.view %input[%base] : buffer -> view<32xi8>
   %results = buffer.view %output[%base] : buffer -> view<192xi8>
@@ -125,7 +126,8 @@ check.scenario @bit_counts_i8_values {
   check.return
 }
 
-func.def @bit_counts_i16(%input: buffer, %output: buffer) {
+func.def @bit_counts_i16(%input_buffer: buffer, %output_buffer: buffer) {
+  %input, %output = buffer.assume.noalias %input_buffer, %output_buffer : buffer, buffer
   %base = index.constant 0 : offset
   %source = buffer.view %input[%base] : buffer -> view<32xi16>
   %results = buffer.view %output[%base] : buffer -> view<192xi16>
@@ -300,7 +302,8 @@ check.scenario @bit_counts_i1_all_bits {
   check.return
 }
 
-func.def @wide_counts(%input: buffer, %output: buffer) {
+func.def @wide_counts(%input_buffer: buffer, %output_buffer: buffer) {
+  %input, %output = buffer.assume.noalias %input_buffer, %output_buffer : buffer, buffer
   %base = index.constant 0 : offset
   %source = buffer.view %input[%base] : buffer -> view<4xi64>
   %results = buffer.view %output[%base] : buffer -> view<30xi64>
@@ -428,6 +431,44 @@ check.scenario @bit_counts_wide_values {
     %output = check.generate.fill value(-1) : tensor<30xi64>
     check.compare<@wide_counts, @wide_counts_oracle>(%input, %output) : (tensor<4xi64>, tensor<30xi64>) -> () {
       check.expect.bitwise actual(%output) expected(%output) : tensor<30xi64>
+    }
+  }
+  check.return
+}
+
+// Clearing the low bit counts at word width. The tally wraps at byte width.
+func.def @seeded_byte_tally(%input: buffer, %output: buffer) {
+  %base = index.constant 0 : offset
+  %inputs = buffer.view %input[%base] : buffer -> view<2xi32>
+  %output_word = buffer.view %output[%base] : buffer -> view<1xi32>
+  %word = view.load %inputs[0] : view<2xi32> -> i32
+  %initial = view.load %inputs[1] : view<2xi32> -> i32
+  %seed = scalar.trunci %initial : i32 to i8
+  %empty = scalar.constant 0 : i32
+  %step = scalar.constant 1 : i32
+  %visit = scalar.constant 1 : i8
+  %rest, %tally = scf.while(%remaining = %word : i32, %count = %seed : i8) -> (i32, i8) {
+    %more = scalar.cmpi ne, %remaining, %empty : i32
+    scf.condition %more, %remaining, %count : i1, i32, i8
+  } do(%bits: i32, %subtotal: i8) {
+    %below = scalar.subi %bits, %step : i32
+    %next = scalar.andi %bits, %below : i32
+    %updated = scalar.addi %subtotal, %visit : i8
+    scf.yield %next, %updated : i32, i8
+  }
+  %result = scalar.extsi %tally : i8 to i32
+  view.store %result, %output_word[0] : i32, view<1xi32>
+  func.return
+}
+
+check.scenario @seeded_byte_tally_values {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    // All 32 bits are set. Adding 32 to 127 wraps to -97.
+    %input = check.generate.iota offset(-1) step(128) : tensor<2xi32>
+    %output = check.generate.fill value(0) : tensor<1xi32>
+    %expected = check.generate.fill value(-97) : tensor<1xi32>
+    check.compare<@seeded_byte_tally>(%input, %output) : (tensor<2xi32>, tensor<1xi32>) -> () {
+      check.expect.bitwise actual(%output) expected(%expected) : tensor<1xi32>
     }
   }
   check.return

@@ -503,15 +503,14 @@ static uint32_t loom_aie2p_native_ingress_records(
     if (copy_byte_offset > UINT32_MAX) {
       return 1;
     }
-    const int64_t offset =
-        first->begin_byte_offset.facts.range_lo + (int64_t)copy_byte_offset;
+    const uint64_t offset =
+        (uint64_t)first->begin_byte_offset.facts.range_lo + copy_byte_offset;
     if (copies == count ||
         request->source.byte_origin_value_id != first->byte_origin_value_id ||
         request->transferred_byte_count != channel->record_byte_length ||
-        request->source.begin_byte_offset.facts.range_lo != offset ||
-        request->source.end_byte_offset.facts.range_hi !=
-            offset + channel->record_byte_length ||
-        request->source.end_byte_offset.facts.range_hi > UINT32_MAX) {
+        (uint64_t)request->source.begin_byte_offset.facts.range_lo != offset ||
+        (uint64_t)request->source.end_byte_offset.facts.range_hi !=
+            offset + channel->record_byte_length) {
       return 1;
     }
     const loom_view_region_t* local_view;
@@ -639,6 +638,8 @@ static iree_status_t loom_aie2p_native_form_worker_transfers(
   const bool configuration =
       worker->execution == LOOM_AIE2P_NATIVE_EXECUTION_CONFIGURATION;
   const bool autonomous = worker->execution == LOOM_AIE2P_NATIVE_EXECUTION_DMA;
+  const bool chain = autonomous && worker->repetition.phase->piece_count > 1;
+  const bool ordered = configuration || chain;
   loom_aie2p_native_queue_t* queues;
   IREE_RETURN_IF_ERROR(iree_arena_allocate_array(
       arena, tile_count * 2, sizeof(*queues), (void**)&queues));
@@ -651,13 +652,13 @@ static iree_status_t loom_aie2p_native_form_worker_transfers(
   uint32_t member_capacity = 0;
   iree_host_size_t stream_index = 0;
   for (const loom_kernel_async_stream_t* stream =
-           configuration ? source->transport.streams[0]
-                         : source->asynchronous->streams;
+           ordered ? source->transport.streams[0]
+                   : source->asynchronous->streams;
        stream;
-       stream = configuration ? (++stream_index < source->transport.stream_count
-                                     ? source->transport.streams[stream_index]
-                                     : NULL)
-                              : stream->next) {
+       stream = ordered ? (++stream_index < source->transport.stream_count
+                               ? source->transport.streams[stream_index]
+                               : NULL)
+                        : stream->next) {
     bool* merged = NULL;
     if (configuration) {
       IREE_RETURN_IF_ERROR(iree_arena_allocate_array(
@@ -723,7 +724,6 @@ static iree_status_t loom_aie2p_native_form_worker_transfers(
           !loom_symbolic_expr_is_linear(&external_view->begin_byte_offset) ||
           !loom_symbolic_expr_is_linear(&local_view->projection_byte_offset) ||
           external->begin_byte_offset.facts.range_lo < 0 ||
-          external->end_byte_offset.facts.range_hi > UINT32_MAX ||
           local_view->projection_byte_offset.facts.range_lo < 0 ||
           local_view->projection_byte_offset.facts.range_hi > UINT32_MAX) {
         return loom_aie2p_native_reject(
@@ -769,6 +769,13 @@ static iree_status_t loom_aie2p_native_form_worker_transfers(
           &context->tiles[(configuration ? local_tile : worker->tile)
                               ->coordinate.column *
                           context->family->row_count];
+      const uint64_t binding_end =
+          (uint64_t)external->end_byte_offset.facts.range_hi +
+          (uint64_t)(source_count - 1) * local_channel->byte_stride;
+      if (binding_end > shim->facts->dma.address_maximum) {
+        return loom_aie2p_native_reject(
+            context, request->op, IREE_SV("a shim-addressable binding span"));
+      }
       if (external->address_alignment < shim->facts->dma.address_alignment ||
           local->address_alignment < local_tile->facts->dma.address_alignment) {
         return loom_aie2p_native_reject(context, request->op,
@@ -801,7 +808,7 @@ static iree_status_t loom_aie2p_native_form_worker_transfers(
             arena, queue->capacity, sizeof(*queue->completions),
             (void**)&queue->completions));
       }
-      if (queue->block != stream->block) {
+      if (!chain && queue->block != stream->block) {
         queue->count = 0;
         queue->block = stream->block;
         queue->group = NULL;
@@ -809,7 +816,7 @@ static iree_status_t loom_aie2p_native_form_worker_transfers(
       }
       const loom_kernel_async_group_t* group =
           &stream->groups[transfer->group_index];
-      if (queue->group != group) {
+      if (chain ? !queue->task : queue->group != group) {
         uint8_t pending = 0;
         for (uint8_t k = 0; k < queue->count; ++k) {
           if (queue->completions[k]->block_ordinal >
@@ -865,24 +872,40 @@ static iree_status_t loom_aie2p_native_form_worker_transfers(
       queue->task->shim_address_dynamic |=
           !autonomous &&
           !loom_symbolic_expr_is_constant(&external_view->begin_byte_offset);
+      queue->task->wide_external |=
+          external->begin_byte_offset.facts.range_hi > UINT32_MAX;
       iree_string_view_t reason;
-      if (autonomous) {
+      if (autonomous && !chain) {
         memcpy(selected->shim_words, worker->repetition.shim_words,
                sizeof(selected->shim_words));
       }
-      if ((!autonomous &&
+      if (((!autonomous || chain) &&
            !loom_aie2p_native_descriptor(
                context, source, external, &shim->facts->dma,
                (uint32_t)request->transferred_byte_count, source_count,
                shim->facts->kind, selected->shim_words, &reason)) ||
-          !loom_aie2p_native_descriptor(
-              context, source, local, &local_tile->facts->dma,
-              (uint32_t)request->transferred_byte_count,
-              autonomous && local_channel->replay.record_count
-                  ? local_channel->replay.record_count
-                  : source_count,
-              local_tile->facts->kind, selected->local_words, &reason)) {
+          (!chain &&
+           !loom_aie2p_native_descriptor(
+               context, source, local, &local_tile->facts->dma,
+               (uint32_t)request->transferred_byte_count,
+               autonomous && local_channel->replay.record_count
+                   ? local_channel->replay.record_count
+                   : source_count,
+               local_tile->facts->kind, selected->local_words, &reason))) {
         return loom_aie2p_native_reject(context, request->op, reason);
+      }
+      if (chain) {
+        const loom_pipeline_transport_phase_t* piece =
+            &worker->repetition.phase[selected->descriptor_ordinal];
+        selected->shim_words[6] = loom_aie2p_native_shim_iterator(
+            (uint32_t)piece->period,
+            (uint32_t)(piece->byte_stride /
+                       shim->facts->dma.transfer_length_granularity));
+        if (!selected->descriptor_ordinal) {
+          loom_aie2p_native_encode_linear_descriptor(
+              &local_tile->facts->dma, local_tile->facts->kind,
+              worker->repetition.record_bytes, selected->local_words);
+        }
       }
       // A fixed slot and projection need no per-issue address patch. Reuse
       // preserves that address in the immutable descriptor template.
@@ -897,7 +920,7 @@ static iree_status_t loom_aie2p_native_form_worker_transfers(
                 (layout->local_address_base + address) >>
                     local_tile->facts->dma.address_encoding_shift);
       }
-      if (autonomous) {
+      if (autonomous && !selected->descriptor_ordinal) {
         const int32_t credits = local_channel->replay.record_count
                                     ? (int32_t)local_channel->replay.credits
                                     : 1;
@@ -942,10 +965,7 @@ static iree_status_t loom_aie2p_native_form_worker_transfers(
       }
       loom_aie2p_native_binding_t* binding =
           &context->bindings[selected->binding];
-      binding->byte_length = iree_max(
-          binding->byte_length,
-          (uint64_t)external->end_byte_offset.facts.range_hi +
-              (uint64_t)(source_count - 1) * local_channel->byte_stride);
+      binding->byte_length = iree_max(binding->byte_length, binding_end);
       binding->byte_alignment =
           iree_max(binding->byte_alignment, external->root_minimum_alignment);
       binding->access |= ingress ? LOOM_AIE2P_ARRAY_BINDING_ACCESS_READ
@@ -953,7 +973,14 @@ static iree_status_t loom_aie2p_native_form_worker_transfers(
       const bool group_end =
           source_count > 1 || j + 1 == stream->transfer_count ||
           stream->transfers[j + 1].group_index != transfer->group_index;
-      if (group_end) {
+      if (chain) {
+        // The last piece retires every external descriptor and advances
+        // the local ring exactly once, independent of authored group sizes.
+        if (queue->task->transfer_count ==
+            worker->repetition.phase->piece_count) {
+          selected->closed_tasks = queue->task;
+        }
+      } else if (group_end) {
         loom_aie2p_native_transfer_task_t** closed_tail =
             &selected->closed_tasks;
         for (iree_host_size_t k = 0; k < tile_count * 2; ++k) {
@@ -1120,6 +1147,22 @@ static iree_status_t loom_aie2p_native_reserve_transfer_bindings(
     }
     loom_aie2p_native_worker_t* owner =
         &context->workers[context->execution.workers[context->core_engines[i]]];
+    for (uint16_t j = 0;
+         iree_status_is_ok(status) && j < worker->storage.binding_count; ++j) {
+      loom_xdna_worker_capture_t* capture = &worker->storage.accesses[j];
+      const loom_aie2p_native_relocation_t* relocation;
+      status = loom_aie2p_native_reserve_binding(context, owner,
+                                                 capture->binding, &relocation);
+      if (iree_status_is_ok(status)) {
+        capture->address = relocation->load_address;
+        // A binding used only for its address needs a mapping. Preserve
+        // the actual permissions for bindings already used by transfers.
+        if (!context->bindings[capture->binding].access) {
+          context->bindings[capture->binding].access =
+              LOOM_AIE2P_ARRAY_BINDING_ACCESS_READ;
+        }
+      }
+    }
     for (loom_aie2p_native_transfer_t* transfer = worker->transfers;
          iree_status_is_ok(status) && transfer; transfer = transfer->next) {
       if (!transfer->shim_descriptor->address_dynamic &&

@@ -54,6 +54,10 @@ def _loop_padding(idles: dict[str, InstructionEncoding]) -> tuple[list[tuple[int
             data.extend(packets[width])
         else:
             spans.append(spans[-1])
+    # The writer reserves one short packet for the second cycle. Check its
+    # greedy split up to a 30-byte gap plus two existing short idle packets.
+    for width in range(4, 36, 2):
+        assert width - spans[(width - 2) // 2][1] in packets
     return spans, bytes(data)
 
 
@@ -139,7 +143,8 @@ def _encoding() -> tuple[str, str, str]:
         written = sum(1 << i for i, operand in enumerate(descriptor.operands) if operand.role in (OperandRole.RESULT, OperandRole.OPERAND_RESULT) or OperandFlag.STATE_WRITE in operand.flags)
         if written > 0xFF:
             raise ValueError(f"{op.form} has more than eight register write positions")
-        forms.append((ins.fixed_value, len(fields), len(choices), len(op.fields), slots[ins.slot], ins.delay_slot_count, written, domains))
+        cascade = {"scd": 1, "mcd": 2}.get(op.stream, 0)
+        forms.append((ins.fixed_value, len(fields), len(choices), len(op.fields), slots[ins.slot], ins.delay_slot_count, cascade, written, domains))
         for field in op.fields:
             if field.cells not in shared:
                 shared[field.cells] = len(cells)

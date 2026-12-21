@@ -34,6 +34,7 @@ enum loom_runtime_input_function_ordinal_e {
   INPUT_FUNCTION_REQUIRE = 2,
   INPUT_FUNCTION_DECODE = 3,
   INPUT_FUNCTION_ENCODE_MARKED = 4,
+  INPUT_FUNCTION_BUFFER_AT = 5,
 };
 
 // Each marker is a little-endian (tag, start, length) triple. The encoder
@@ -255,20 +256,41 @@ static iree_status_t loom_runtime_input_prefix(
   return status;
 }
 
+// With a complete byte alphabet, collecting IDs can start with the same
+// window as counting them. Either call may grow it for indivisible segments.
+static iree_host_size_t loom_runtime_input_transform_size(
+    const iree_tokenizer_t* tokenizer, iree_host_size_t largest_gap,
+    iree_host_size_t result_bytes,
+    iree_tokenizer_special_token_flags_t match_flags) {
+  if (result_bytes &&
+      iree_any_bit_set(match_flags, IREE_TOKENIZER_SPECIAL_TOKEN_FLAG_LSTRIP)) {
+    // Even one left-stripping token may need to retain every preceding space.
+    return iree_tokenizer_transform_buffer_oneshot_size(largest_gap);
+  }
+  const iree_host_size_t streaming =
+      iree_tokenizer_transform_buffer_recommended_size(largest_gap);
+  if (!result_bytes ||
+      iree_tokenizer_vocab_has_byte_alphabet(iree_tokenizer_vocab(tokenizer))) {
+    return streaming;
+  }
+  // A sparse model can merge across arbitrarily many omitted bytes. Reserve
+  // the ordinary span, estimated at four bytes per requested ID for prefixes.
+  const iree_host_size_t prefix = iree_tokenizer_transform_buffer_oneshot_size(
+      iree_min(largest_gap, result_bytes));
+  return prefix ? iree_max(prefix, streaming) : 0;
+}
+
 // Both a bounded prefix and a complete measurement use the same stream,
 // including the source positions of raw tokens deferred across pulls.
 static iree_status_t loom_runtime_input_encode(
     loom_runtime_input_module_t* module, iree_string_view_t text,
     iree_tokenizer_encode_flags_t flags, uint64_t capacity,
-    iree_host_size_t largest_gap, loom_runtime_input_markers_t* markers,
+    iree_host_size_t transform_size, loom_runtime_input_markers_t* markers,
     iree_vm_buffer_t** output, iree_host_size_t* out_count) {
   const bool measuring = capacity == UINT64_MAX;
   iree_host_size_t state_size = 0;
   IREE_RETURN_IF_ERROR(iree_tokenizer_encode_state_calculate_size(
       module->tokenizer, &state_size));
-  const iree_host_size_t transform_size =
-      measuring ? iree_tokenizer_transform_buffer_recommended_size(largest_gap)
-                : iree_tokenizer_transform_buffer_oneshot_size(largest_gap);
   if (!transform_size || state_size > SIZE_MAX - transform_size) {
     return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
                             "prompt tokenizer storage size overflow");
@@ -378,6 +400,22 @@ static iree_status_t loom_runtime_input_module_start(
     iree_vm_execution_outcome_t* out_outcome) {
   loom_runtime_input_module_t* module = (loom_runtime_input_module_t*)base;
   const iree_vm_call_packet_t* call = &params->call;
+  if (params->function_ordinal == INPUT_FUNCTION_BUFFER_AT) {
+    const uint64_t ordinal = iree_vm_call_value_argument_load(call, 0);
+    const iree_vm_call_span_t buffers =
+        iree_vm_call_span_argument_load(call, 2);
+    if (ordinal >= buffers.count) {
+      return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
+                              "buffer index %" PRIu64
+                              " is outside a selection of %" PRIu64,
+                              ordinal, buffers.count);
+    }
+    iree_vm_ref_t buffer =
+        iree_vm_ref_retain(((const iree_vm_ref_t*)buffers.data)[ordinal]);
+    iree_vm_call_ref_result_store_move(call, 0, &buffer);
+    *out_outcome = IREE_VM_EXECUTION_OUTCOME_COMPLETED;
+    return iree_ok_status();
+  }
   if (params->function_ordinal == INPUT_FUNCTION_REQUIRE &&
       iree_vm_call_value_argument_load(call, 0)) {
     *out_outcome = IREE_VM_EXECUTION_OUTCOME_COMPLETED;
@@ -441,6 +479,8 @@ static iree_status_t loom_runtime_input_module_start(
   const bool marked = params->function_ordinal == INPUT_FUNCTION_ENCODE_MARKED;
   loom_runtime_input_markers_t markers = {0};
   iree_host_size_t largest_gap = text.size;
+  const iree_tokenizer_match_hints_t hints =
+      iree_tokenizer_match_hints(module->tokenizer, flags);
   // One ID per ordinary byte. For text expected to match raw tokens, use
   // the shortest spelling. Only the stream determines the actual count.
   iree_host_size_t estimated_count = text.size;
@@ -448,10 +488,9 @@ static iree_status_t loom_runtime_input_module_start(
     iree_host_size_t marked_bytes = 0;
     IREE_RETURN_IF_ERROR(loom_runtime_input_read_markers(
         call, text, &markers, &marked_bytes, &largest_gap));
-    const iree_host_size_t raw_width =
-        iree_tokenizer_raw_token_size_hint(module->tokenizer, flags);
-    if (raw_width) {
-      estimated_count = text.size - marked_bytes + marked_bytes / raw_width;
+    if (hints.raw_width) {
+      estimated_count =
+          text.size - marked_bytes + marked_bytes / hints.raw_width;
     } else {
       largest_gap = text.size;
     }
@@ -467,17 +506,20 @@ static iree_status_t loom_runtime_input_module_start(
     slots = iree_max(
         1, estimated_count + iree_min(framing, slots - estimated_count));
   }
+  const iree_host_size_t result_bytes = slots * sizeof(int32_t);
   iree_vm_buffer_t* output = NULL;
-  IREE_RETURN_IF_ERROR(iree_vm_buffer_create(slots * sizeof(int32_t),
-                                             iree_alignof(int32_t),
-                                             module->host_allocator, &output));
+  IREE_RETURN_IF_ERROR(iree_vm_buffer_create(
+      result_bytes, iree_alignof(int32_t), module->host_allocator, &output));
   iree_host_size_t count = 0;
   iree_status_t status = iree_ok_status();
   if (capacity) {
     IREE_TRACE_ZONE_BEGIN_NAMED(z_encode, "loom_serve_input_encode");
     IREE_TRACE_ZONE_APPEND_VALUE_I64(z_encode, text.size);
-    status = loom_runtime_input_encode(module, text, flags, capacity,
-                                       largest_gap, &markers, &output, &count);
+    const iree_host_size_t transform_size = loom_runtime_input_transform_size(
+        module->tokenizer, largest_gap, result_bytes, hints.flags);
+    status =
+        loom_runtime_input_encode(module, text, flags, capacity, transform_size,
+                                  &markers, &output, &count);
     IREE_TRACE_ZONE_END(z_encode);
   }
   if (iree_status_is_ok(status) && marked) {
@@ -513,31 +555,44 @@ static const iree_vm_module_signature_type_t input_encode_marked_arguments[] = {
     {IREE_VM_MODULE_SIGNATURE_TYPE_KIND_REF, 0}};
 static const iree_vm_module_signature_type_t input_encode_results[] = {
     {IREE_VM_MODULE_SIGNATURE_TYPE_KIND_REF, 0}, {IREE_VM_SCALAR_TYPE_I64, 0}};
-static const iree_vm_module_signature_type_t input_lookup_arguments[] = {
+static const iree_vm_module_signature_type_t input_buffer_field[] = {
     {IREE_VM_MODULE_SIGNATURE_TYPE_KIND_REF, 0}};
 static const iree_vm_module_signature_type_t input_lookup_results[] = {
     {IREE_VM_SCALAR_TYPE_I32, 0}};
 static const iree_vm_module_signature_type_t input_require_arguments[] = {
     {IREE_VM_SCALAR_TYPE_I32, 0}, {IREE_VM_MODULE_SIGNATURE_TYPE_KIND_REF, 0}};
 
+static const iree_vm_module_signature_type_t input_buffer_at_arguments[] = {
+    {IREE_VM_SCALAR_TYPE_I64, 0},
+    {IREE_VM_SCALAR_TYPE_I64, 0},
+    {IREE_VM_MODULE_SIGNATURE_TYPE_KIND_SPAN |
+         IREE_VM_MODULE_SIGNATURE_TYPE_KIND_SPAN_READ_ONLY |
+         IREE_VM_MODULE_SIGNATURE_TYPE_KIND_REF,
+     0}};
+
 static const iree_vm_module_callable_type_declaration_t input_callables[] = {
-    {.signature = {.arguments = {input_lookup_arguments, 1, 0, 1, 0},
+    {.signature = {.arguments = {input_buffer_field, 1, 0, 1, 0},
                    .results = {input_lookup_results, 1, 1, 0, 0}}},
     {.signature = {.arguments = {input_require_arguments, 2, 1, 1, 0}}},
+    {.signature = {.arguments = {input_buffer_at_arguments, 3, 4, 0, 0},
+                   .results = {input_buffer_field, 1, 0, 1, 0}}},
     {.signature = {.arguments = {input_encode_arguments, 3, 2, 1, 0},
                    .results = {input_encode_results, 2, 1, 1, 0}}},
     {.signature = {.arguments = {input_encode_marked_arguments, 4, 2, 2, 0},
                    .results = {input_encode_results, 2, 1, 1, 0}}},
 };
 static const iree_vm_module_export_declaration_t input_exports[] = {
-    {.export_name = IREE_SVL("decode"),
+    {.export_name = IREE_SVL("buffer_at"),
      .callable_type_ordinal = 2,
+     .function_ordinal = INPUT_FUNCTION_BUFFER_AT},
+    {.export_name = IREE_SVL("decode"),
+     .callable_type_ordinal = 3,
      .function_ordinal = INPUT_FUNCTION_DECODE},
     {.export_name = IREE_SVL("encode"),
-     .callable_type_ordinal = 2,
+     .callable_type_ordinal = 3,
      .function_ordinal = INPUT_FUNCTION_ENCODE},
     {.export_name = IREE_SVL("encode_marked"),
-     .callable_type_ordinal = 3,
+     .callable_type_ordinal = 4,
      .function_ordinal = INPUT_FUNCTION_ENCODE_MARKED},
     {.export_name = IREE_SVL("lookup"),
      .callable_type_ordinal = 0,
@@ -606,7 +661,7 @@ iree_status_t loom_runtime_input_module_create(
       .counts = {.function_count = IREE_ARRAYSIZE(input_exports),
                  .callable_type_count = IREE_ARRAYSIZE(input_callables),
                  .export_count = IREE_ARRAYSIZE(input_exports),
-                 .callable_fields = {.value_count = 8, .ref_count = 7}},
+                 .callable_fields = {.value_count = 12, .ref_count = 8}},
   };
   iree_status_t status = iree_vm_module_initialize(
       &input_module_vtable, &module->descriptor, &module->base);
@@ -627,8 +682,12 @@ iree_status_t loom_runtime_input_invoke(iree_vm_module_t* base,
   loom_runtime_input_module_t* module = (loom_runtime_input_module_t*)base;
   *out_explained = false;
   module->explained = out_explained;
+  iree_vm_error_t* raised = NULL;
   iree_status_t status =
-      iree_vm_invoke(invocation, function, arguments, results);
+      iree_vm_invoke(invocation, function, arguments, results, &raised);
+  if (iree_status_is_ok(status) && raised) {
+    status = iree_vm_error_consume_status(raised);
+  }
   module->explained = NULL;
   return status;
 }

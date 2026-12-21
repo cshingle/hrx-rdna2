@@ -27,6 +27,51 @@
 #include "loom/target/low_legality.h"
 #include "loom/target/pass_environment.h"
 #include "loom/target/reporting/low.h"
+#include "loom/transforms/func/errors.h"
+
+static const loom_pass_info_t loom_project_errors_info = {
+    .name = IREE_SVL("project-errors"),
+    .description = IREE_SVL("Keep direct error carriers or project codes."),
+    .kind = LOOM_PASS_MODULE,
+};
+
+const loom_pass_info_t* loom_project_errors_pass_info(void) {
+  return &loom_project_errors_info;
+}
+
+iree_status_t loom_project_errors_run(loom_pass_t* pass,
+                                      loom_module_t* module) {
+  if (!module->may_have_ordered_regions && !module->may_have_throws &&
+      !loom_module_contains_error_type(module)) {
+    return iree_ok_status();
+  }
+  // A declaration with no concrete version has no target ABI to project.
+  // Select only code-based versions so direct targets need no rewrite or
+  // symbol table allocation.
+  const loom_function_version_list_t* versions =
+      loom_target_pass_capability_function_versions(
+          loom_target_pass_capability_from_pass(pass));
+  const loom_low_pass_capability_t* low =
+      loom_low_pass_capability_from_pass(pass);
+  bool* selected = NULL;
+  for (iree_host_size_t i = 0; i < versions->count; ++i) {
+    const loom_function_version_t* version = versions->values[i];
+    if (loom_low_pass_capability_source_type_supported(
+            low, loom_target_function_version_target_facts(version), module,
+            loom_type_error())) {
+      continue;
+    }
+    if (!selected) {
+      const iree_host_size_t size = module->symbols.count * sizeof(*selected);
+      IREE_RETURN_IF_ERROR(
+          iree_arena_allocate(pass->arena, size, (void**)&selected));
+      memset(selected, 0, size);
+    }
+    selected[loom_func_like_callee(version->function).symbol_id] = true;
+  }
+  return selected ? loom_project_error_values(pass, module, selected)
+                  : iree_ok_status();
+}
 
 typedef struct loom_low_source_to_low_pass_state_t {
   // Control-flow shape expected by source-to-low.
@@ -490,6 +535,15 @@ iree_status_t loom_low_source_to_low_run(loom_pass_t* pass,
     if (selection->kind == LOOM_LOW_SOURCE_SELECTION_REPRESENTATION) {
       ++selected_projection_count;
       continue;
+    }
+    // A custom pipeline can omit expansion. Even an always-successful body
+    // must preserve its declared outcome at the callable boundary.
+    if (module->may_have_throws &&
+        loom_func_like_declares_throws(selection->func)) {
+      status = loom_diagnose_exceptional_exit(pass, module, selection->func.op);
+      ++statistics->errors;
+      emitted_error_diagnostics = true;
+      break;
     }
     if (selection->kind == LOOM_LOW_SOURCE_SELECTION_DECLARATION) {
       ++selected_declaration_count;

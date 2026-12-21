@@ -496,6 +496,11 @@ static const loom_pass_descriptor_t kBuiltinPassDescriptors[] = {
         .function_run = loom_decompose_view_transports_run,
     },
     {
+        .key = IREE_SVL("expand-raises"),
+        .info = loom_expand_raises_pass_info,
+        .module_run = loom_expand_raises_run,
+    },
+    {
         .key = IREE_SVL("inline-callables"),
         .info = loom_inline_callables_pass_info,
         .module_run = loom_inline_callables_run,
@@ -626,6 +631,14 @@ static const loom_pass_descriptor_t kBuiltinPassDescriptors[] = {
         .key = IREE_SVL("project-boundary-representations"),
         .info = loom_project_boundary_representations_pass_info,
         .module_run = loom_project_boundary_representations_run,
+        .requirement_defs = kMutableFunctionVersionRequirements,
+        .requirement_count =
+            IREE_ARRAYSIZE(kMutableFunctionVersionRequirements),
+    },
+    {
+        .key = IREE_SVL("project-errors"),
+        .info = loom_project_errors_pass_info,
+        .module_run = loom_project_errors_run,
         .requirement_defs = kMutableFunctionVersionRequirements,
         .requirement_count =
             IREE_ARRAYSIZE(kMutableFunctionVersionRequirements),

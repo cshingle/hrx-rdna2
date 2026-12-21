@@ -717,6 +717,20 @@ static void loom_vector_component_enqueue_retained_record(
   worklist[(*worklist_count)++] = record_index;
 }
 
+// With a fixed register bank, defer multi-packet stores until linearization
+// exposes the ranges. A disjoint store can then retire packets as they arrive
+// instead of keeping the whole result live.
+static bool loom_vector_component_spans_registers(
+    const loom_target_vector_packet_policy_t* policy,
+    const loom_vector_component_record_t* record, loom_type_t type) {
+  if (!policy->packet_register_count) {
+    return false;
+  }
+  const uint32_t bits = loom_vector_packet_element_bit_count(
+      policy, loom_type_element_type(type));
+  return (uint64_t)record->lane_count * bits > policy->native_bit_counts[0];
+}
+
 // Expands from rejected roots through every edge that cannot preserve an
 // authored aggregate. A retained result reaches both its direct producers and
 // consumers; a retained load reaches all decomposable consumers that share its
@@ -727,9 +741,9 @@ static iree_status_t loom_vector_component_expand_retained_packet_closures(
   if (plan->producer_closures == NULL) {
     return iree_ok_status();
   }
-  const bool defer_shaped_memory =
-      plan->callbacks.deferrals && loom_vector_packet_retains_compute_width(
-                                       plan->context->vector_packet_policy);
+  const loom_target_vector_packet_policy_t* policy =
+      plan->context->vector_packet_policy;
+  const bool retain_width = loom_vector_packet_retains_compute_width(policy);
 
   uint32_t* worklist = NULL;
   IREE_RETURN_IF_ERROR(
@@ -781,11 +795,11 @@ static iree_status_t loom_vector_component_expand_retained_packet_closures(
       const loom_value_t* load_value =
           loom_module_value(plan->context->module, operand);
       closure->linearize_memory |=
-          defer_shaped_memory && loom_type_rank(load_value->type) > 1;
+          plan->context->mode == LOOM_TARGET_LEGALIZATION_MODE_EAGER &&
+          retain_width && loom_type_rank(load_value->type) > 1;
       IREE_RETURN_IF_ERROR(loom_vector_packet_load_candidate_bits(
-          plan->context, loom_value_def_op(load_value),
-          plan->context->vector_packet_policy, load_value->type,
-          &retained_load->candidate_bits));
+          plan->context, loom_value_def_op(load_value), policy,
+          load_value->type, &retained_load->candidate_bits));
       const loom_use_t* use = NULL;
       loom_value_for_each_use(load_value, use) {
         const loom_op_t* user_op = loom_use_user_op(*use);
@@ -814,8 +828,11 @@ static iree_status_t loom_vector_component_expand_retained_packet_closures(
     loom_value_for_each_use(result_value, use) {
       const loom_op_t* user_op = loom_use_user_op(*use);
       if (user_op->result_count != 1) {
-        if (defer_shaped_memory && loom_type_rank(result_value->type) > 1 &&
-            loom_vector_store_isa(user_op) && !record->blocked) {
+        if (plan->context->mode == LOOM_TARGET_LEGALIZATION_MODE_EAGER &&
+            loom_type_rank(result_value->type) > 1 &&
+            loom_vector_store_isa(user_op) && !record->blocked &&
+            (retain_width || loom_vector_component_spans_registers(
+                                 policy, record, result_value->type))) {
           closure->demanded = true;
           closure->linearize_memory = true;
         }
@@ -1319,6 +1336,23 @@ static iree_status_t loom_vector_component_compact(
   return iree_ok_status();
 }
 
+// A sole store can retire groups of inputs while capturing just results.
+static bool loom_vector_component_prefers_read_groups(
+    const loom_target_vector_packet_policy_t* policy,
+    const loom_vector_component_t* component, uint32_t load_count,
+    const loom_value_t* first_input, const loom_value_t* result) {
+  if (load_count > 1) {
+    return component->packet_count * (1u + (uint64_t)load_count) >
+           LOOM_VECTOR_PACKET_STATIC_OP_LIMIT;
+  }
+  const uint32_t input_bits = loom_vector_packet_element_bit_count(
+      policy, loom_type_element_type(first_input->type));
+  const uint32_t output_bits = loom_vector_packet_element_bit_count(
+      policy, loom_type_element_type(result->type));
+  return loom_vector_packet_narrows_large_input(policy, component->lane_count,
+                                                input_bits, output_bits);
+}
+
 static iree_status_t loom_vector_component_select(
     loom_vector_component_plan_t* plan, loom_vector_component_t* component) {
   if (!component->widest_lanes) {
@@ -1430,7 +1464,7 @@ static iree_status_t loom_vector_component_select(
          !loom_vector_packet_private_staging_allowed(policy))) {
       if (!last->store_packet_bits) {
         component->action = LOOM_VECTOR_COMPONENT_DEFER_TO_STORE;
-      } else if (plan->callbacks.deferrals) {
+      } else if (plan->context->mode == LOOM_TARGET_LEGALIZATION_MODE_EAGER) {
         // The composed store could not stream. Preserve this consumer until
         // final legalization can see the producer's actual representation.
         loom_vector_component_deferrals_t* deferrals =
@@ -1442,28 +1476,41 @@ static iree_status_t loom_vector_component_select(
     }
     return iree_ok_status();
   }
+  // Retain short independent packets. Beyond two groups let the sole
+  // store choose a grouped loop or preserve the original snapshot.
+  if (plan->context->mode == LOOM_TARGET_LEGALIZATION_MODE_EAGER &&
+      last->union_partition == LOOM_VECTOR_COMPONENT_PREFER_TERMINAL &&
+      last->store_value != LOOM_VALUE_ID_INVALID &&
+      component->packet_count > 2u * LOOM_VECTOR_PACKET_TRANSFER_GROUP_LIMIT &&
+      iree_any_bit_set(
+          policy->flags,
+          LOOM_TARGET_VECTOR_PACKET_POLICY_FLAG_PREFER_NATIVE_STREAMS)) {
+    component->action = LOOM_VECTOR_COMPONENT_DEFER_TO_STORE;
+    return iree_ok_status();
+  }
   component->packet_lane_count =
       uniform_lanes ? uniform_lanes : component->widest_lanes;
-  // A component retains a tuple for each input and one for its result. A
-  // sole store can retire groups of inputs while capturing just the result.
-  // Keep the authored anchor if an intervening barrier requires snapshots.
+  if (plan->context->mode != LOOM_TARGET_LEGALIZATION_MODE_EAGER ||
+      last->store_value == LOOM_VALUE_ID_INVALID || !retained_load_count) {
+    return iree_ok_status();
+  }
+  const loom_value_t* first_input = loom_module_value(
+      plan->context->module,
+      plan->context->value_domain->value_ids[first_load_ordinal]);
+  const loom_value_t* result =
+      loom_module_value(plan->context->module, last->store_value);
   const bool group_reads =
       iree_any_bit_set(
           policy->flags,
           LOOM_TARGET_VECTOR_PACKET_POLICY_FLAG_GROUP_NATIVE_READS) &&
-      retained_load_count > 1 &&
-      component->packet_count * (1u + (uint64_t)retained_load_count) >
-          LOOM_VECTOR_PACKET_STATIC_OP_LIMIT;
-  if (plan->context->mode == LOOM_TARGET_LEGALIZATION_MODE_EAGER &&
-      last->store_value != LOOM_VALUE_ID_INVALID &&
-      (group_reads ||
-       loom_vector_packet_inputs_fill_registers(policy, component->packet_count,
-                                                retained_load_count))) {
-    const loom_op_t* first_load = loom_value_def_op(loom_module_value(
-        plan->context->module,
-        plan->context->value_domain->value_ids[first_load_ordinal]));
-    const loom_op_t* store = loom_use_user_op(*loom_value_single_use(
-        loom_module_value(plan->context->module, last->store_value)));
+      loom_vector_component_prefers_read_groups(
+          policy, component, retained_load_count, first_input, result);
+  // Keep the authored anchor if an intervening barrier requires snapshots.
+  if (group_reads ||
+      loom_vector_packet_inputs_fill_registers(policy, component->packet_count,
+                                               retained_load_count)) {
+    const loom_op_t* first_load = loom_value_def_op(first_input);
+    const loom_op_t* store = loom_use_user_op(*loom_value_single_use(result));
     bool can_move = false;
     IREE_RETURN_IF_ERROR(loom_vector_packet_read_can_cross(
         plan->context, first_load, store, &can_move));
@@ -1638,10 +1685,10 @@ static iree_status_t loom_vector_component_defer_shaped_load_component(
     loom_vector_component_plan_t* plan,
     const loom_vector_component_t* component, bool* out_deferred) {
   *out_deferred = false;
-  loom_vector_component_deferrals_t* deferrals = plan->callbacks.deferrals;
-  if (!deferrals) {
+  if (plan->context->mode != LOOM_TARGET_LEGALIZATION_MODE_EAGER) {
     return iree_ok_status();
   }
+  loom_vector_component_deferrals_t* deferrals = plan->callbacks.deferrals;
 
   uint32_t member_index = component->first_member_index;
   while (member_index != LOOM_VECTOR_COMPONENT_INDEX_INVALID) {

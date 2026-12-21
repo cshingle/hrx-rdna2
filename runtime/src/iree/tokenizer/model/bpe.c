@@ -205,8 +205,9 @@ static void iree_tokenizer_bpe_state_deinitialize(
     iree_tokenizer_model_state_t* state) {
   IREE_TRACE_ZONE_BEGIN(z0);
   iree_tokenizer_bpe_state_t* bpe_state = (iree_tokenizer_bpe_state_t*)state;
-  iree_allocator_free(bpe_state->workspace_allocator,
-                      bpe_state->symbol_storage);
+  if (bpe_state->owned_symbol_capacity) {
+    iree_allocator_free(bpe_state->workspace_allocator, bpe_state->symbols);
+  }
   IREE_TRACE_ZONE_END(z0);
 }
 
@@ -214,6 +215,7 @@ static void iree_tokenizer_bpe_state_reset(
     iree_tokenizer_model_state_t* state) {
   iree_tokenizer_bpe_state_t* bpe_state = (iree_tokenizer_bpe_state_t*)state;
   bpe_state->phase = IREE_TOKENIZER_BPE_PHASE_SEGMENT_START;
+  bpe_state->prefix_length = 0;
 }
 
 //===----------------------------------------------------------------------===//
@@ -254,5 +256,4 @@ static const iree_tokenizer_model_vtable_t iree_tokenizer_bpe_model_vtable = {
     .state_finalize = iree_tokenizer_bpe_state_finalize,
     .state_has_pending = iree_tokenizer_bpe_state_has_pending,
     .get_token_string = iree_tokenizer_bpe_get_token_string,
-    .find_split = iree_tokenizer_bpe_find_split,
 };

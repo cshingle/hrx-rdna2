@@ -118,11 +118,12 @@ TEST_F(ControllerTest, LoadsUnequalColumnProgramsAtOneStride) {
 aie4.target<array> @device {device_profile = "amd.xdna.aie4:3x6+column-programs"}
 low.func.def retain target<amd.xdna.aie4.array>(@device) abi(array_program) @stream() asm {
   dma.load 1, 0, 0, 1, 128, 64
+  column.begin
 )";
   for (int i = 0; i < 64; ++i) {
     source += "  dma.load 0, " + std::to_string(64 * i) + ", 2, 5, 128, 64\n";
   }
-  source += "  return\n}\n";
+  source += "  column.end\n  return\n}\n";
   ModulePtr module;
   IREE_ASSERT_OK(ParseModule(iree_make_cstring_view(source.c_str()), &module));
   bool emitted = false;
@@ -158,6 +159,12 @@ low.func.def retain target<amd.xdna.aie4.array>(@device) abi(array_program) @str
     }
   }
   ASSERT_EQ(tables->header.relocation_count, 65u);
+  // The idle controller joins the standalone transfer and the whole
+  // sequence once each, using alternate remote resources before END_JOB.
+  const uint8_t* idle = bytes.data() + stride + 24;
+  EXPECT_EQ(iree_unaligned_load_le_u32(idle), 0x10012u);
+  EXPECT_EQ(iree_unaligned_load_le_u32(idle + 8), 0x20012u);
+  EXPECT_EQ(iree_unaligned_load_le_u32(idle + 16), 0x7u);
   for (uint32_t i = 0; i < tables->header.relocation_count; ++i) {
     const auto& field = tables->relocations[i];
     EXPECT_EQ(field.byte_offset / stride, i ? 2u : 0u);
@@ -1171,6 +1178,15 @@ TEST_F(ControllerTest, RejectsUnknownLayoutBeforeEmission) {
   EXPECT_EQ(capture.emissions[0].error, LOOM_ERR_XDNA_030);
 }
 
+// Full and partial fetch-group idle packets from the native assembler.
+constexpr std::initializer_list<uint8_t> kFullIdle = {
+    0x7f, 0x00, 0x00, 0x0a, 0x01, 0x00, 0x58, 0x97, 0xf0, 0xf9, 0xbf,
+    0x37, 0xeb, 0xd2, 0xc1, 0x97, 0x01, 0x7e, 0x7a, 0x03, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+constexpr std::initializer_list<uint8_t> kPartialIdle = {
+    0x7e, 0x00, 0x00, 0x0a, 0x01, 0x00, 0x58, 0x97, 0xf0, 0xf9,
+    0xbf, 0x37, 0xeb, 0xd2, 0xc1, 0x97, 0x01, 0x7e, 0x7a, 0x03};
+
 // Duplicate one accumulator half into an aligned pair, then keep both
 // halves live across a loop. Compare the complete worker against the
 // native assembler encoding, including delay slots and fallthroughs.
@@ -1217,12 +1233,17 @@ low.func.def target<amd.xdna.aie4.core>(@core) abi(object_function) @tile() asm 
   packet(0x0a, {0x3c, 0x2e, 0x00, 0x80});
   // VMOV CMAH0, CMAL0.
   packet(0x18, {0x7c, 0x98, 0x00, 0x04});
+  // Widen the last of three drain cycles to align the loop entry.
+  packet(0x20, kFullIdle);
   // VST CMAL0, [P0 + 256] and ADDM.NC R0, R0, -1.
   packet(0x40, {0x44, 0x00, 0xf0, 0x0f, 0x02, 0x5c, 0x00, 0x88});
   // JZ R0, 0x80.
   packet(0x48, {0xf4, 0x00, 0x00, 0x03, 0x00, 0x40, 0x00, 0x00});
   // J 0x40.
   packet(0x5a, {0xf4, 0x00, 0x00, 0x03, 0x08, 0x20, 0x00, 0x00});
+  // Three short idles, NOPX and a wide idle fill exactly five delay slots.
+  packet(0x68, {0xbc, 0xfa, 0xbf, 0x37});
+  packet(0x6c, kPartialIdle);
   // VST CMAH0, [P0 + 384].
   packet(0x80, {0xbc, 0x5c, 0x02, 0x8c});
   // DONE.
@@ -1347,16 +1368,12 @@ low.func.def target<amd.xdna.aie4.core>(@core) abi(object_function) @tile() asm 
   packet(0x32, {0x55, 0x03, 0x60, 0x5d, 0x3a, 0x58, 0x97, 0xf0, 0xf9, 0xbf,
                 0x37, 0x7e, 0x7a, 0x03});
   for (uint32_t address : {0x40u, 0x60u, 0x80u, 0xa0u, 0xe0u}) {
-    packet(address,
-           {0x7f, 0x00, 0x00, 0x0a, 0x01, 0x00, 0x58, 0x97, 0xf0, 0xf9, 0xbf,
-            0x37, 0xeb, 0xd2, 0xc1, 0x97, 0x01, 0x7e, 0x7a, 0x03, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
+    packet(address, kFullIdle);
   }
   // ADDM.NC R0, R0, -1 and three idle packets before LE.
   packet(0xc0, {0x7c, 0xf0, 0x0f, 0x02});
   packet(0xc6, {0x30, 0xff, 0xf7, 0xe6, 0xcb, 0x00});
-  packet(0xcc, {0x7e, 0x00, 0x00, 0x0a, 0x01, 0x00, 0x58, 0x97, 0xf0, 0xf9,
-                0xbf, 0x37, 0xeb, 0xd2, 0xc1, 0x97, 0x01, 0x7e, 0x7a, 0x03});
+  packet(0xcc, kPartialIdle);
   // DONE and RET LR.
   packet(0x100, {0xbc, 0xfa, 0xbf, 0x17});
   packet(0x110, {0xbc, 0xfa, 0xbf, 0x07});
@@ -1659,6 +1676,47 @@ low.func.def target<amd.xdna.aie4.core>(@core) abi(object_function) @tile() asm 
   }
 }
 
+// A later launch cannot supply a blocked core, even on the correct tile.
+// Vertically adjacent tiles can only exchange records towards row zero.
+TEST_F(ControllerTest, RejectsDisconnectedCascadePorts) {
+  for (const char* placements : {
+           "program.run @send, 0, 3\nprogram.run @receive, 0, 2",
+           "program.group 2\nprogram.run @send, 0, 2\n"
+           "program.run @receive, 0, 3",
+           "program.run @receive, 0, 5",
+       }) {
+    SCOPED_TRACE(placements);
+    const std::string source =
+        std::string(kTarget) + "@invalid() asm {\n" + placements + R"(
+  return
+}
+aie4.target<core> @core
+low.func.def target<amd.xdna.aie4.core>(@core) abi(object_function) @send() asm {
+  %base = mov.p 917504
+  %value = load.x %base, 0
+  %port = mov.mcden 1
+  vmov.mcd %value, %port
+  return
+}
+low.func.def target<amd.xdna.aie4.core>(@core) abi(object_function) @receive() asm {
+  %port = mov.scden 1
+  %value = vmov.scd %port
+  return
+}
+)";
+    ModulePtr module;
+    IREE_ASSERT_OK(
+        ParseModule(iree_make_cstring_view(source.c_str()), &module));
+    DiagnosticEmissionCapture capture;
+    bool emitted = false;
+    IREE_ASSERT_OK(Compile(module.get(), capture.emitter(), nullptr,
+                           iree_allocator_system(), &emitted));
+    EXPECT_FALSE(emitted);
+    ASSERT_EQ(capture.emissions.size(), 1u);
+    EXPECT_EQ(capture.emissions[0].error, LOOM_ERR_XDNA_051);
+  }
+}
+
 TEST_F(ControllerTest, RejectsInvalidTransfersAndCoreReferences) {
   for (const char* instruction : {
            "dma.load 0, 0, 3, 2, 0, 4",
@@ -1680,11 +1738,19 @@ TEST_F(ControllerTest, RejectsInvalidTransfersAndCoreReferences) {
            "program.run 0, 0, 2",
            "program.run @invalid, 0, 1",
            "program.run @invalid, 0, 2",
+           "program.address 0, 0",
+           "program.run @tile, 0, 2 {storage_bytes = 16}\nprogram.address 1, 0",
+           "program.run @tile, 0, 2 {storage_bytes = 16}\nprogram.address 0, 4",
+           "program.run @tile, 0, 2 {storage_bytes = 16}\nprogram.address 0, "
+           "16",
            "program.group 0",
            "program.group 4294967295",
            "program.group 2\nprogram.run @tile, 0, 2",
            "program.group 2\nprogram.run @tile, 0, 2\nprogram.run @tile, 0, 2",
            "program.group 2\ndma.load 0, 0, 0, 1, 0, 4",
+           "column.begin",
+           "column.end",
+           "column.begin\ncolumn.begin\ncolumn.end\ncolumn.end",
        }) {
     SCOPED_TRACE(instruction);
     const std::string source =
@@ -1752,17 +1818,19 @@ low.func.def target<amd.xdna.aie4.core>(@core) abi(object_function) @tile() asm 
 
 // The largest segment must fit at every selected origin. Concatenation
 // occurs on the stream, so the binding need only cover one such span.
+// Each 4096-word row exceeds a single shim wrap. Both rows must fit
+// in one descriptor execution before the next selected origin.
 TEST_F(ControllerTest, BindsEverySegmentAtTheSameWideOrigin) {
   const std::string source = std::string(kTarget) + R"(@segments() asm {
   program.run @tile, 0, 2
-  fifo.load.segments 0, 4294967296, 0, 16 {binding_stride = 16, capacity = 16, free_lock = 0, period = 2, records = 16, tile_stride = 16, value_column = 1, value_row = 3, value_offset = 8, value_extent = 4294967324, value_stride = 8}
+  fifo.load.segments 0, 4294967296, 0, 16384 {binding_stride = 32768, capacity = 4, free_lock = 0, period = 2, records = 4, tile_stride = 16384, value_column = 1, value_row = 3, value_offset = 8, value_extent = 4295016444, value_stride = 8}
   return
 }
 aie4.target<core> @core
 low.func.def target<amd.xdna.aie4.core>(@core) abi(object_function) @tile() asm {
-  %take = mov.r.long -16
+  %take = mov.r.long -4
   acq %take, 49
-  %give = mov.r.long 16
+  %give = mov.r.long 4
   rel %give, 48
   return
 }
@@ -1779,15 +1847,73 @@ low.func.def target<amd.xdna.aie4.core>(@core) abi(object_function) @tile() asm 
   const auto* tables = iree_hal_amd_xdna_image_tables(image_);
   const auto& entry = tables->entries[0];
   ASSERT_EQ(entry.binding_count, 1u);
-  ASSERT_EQ(entry.dynamic_relocation_count, 8u);
+  ASSERT_EQ(entry.dynamic_relocation_count, 2u);
   constexpr uint64_t kOrigin = UINT64_C(1) << 32;
-  constexpr uint64_t kSpan = kOrigin - 4 + 32;
+  constexpr uint64_t kSpan = kOrigin - 4 + 32768 + 16384;
   EXPECT_EQ(tables->bindings[entry.first_binding].minimum_byte_length,
             kOrigin + kSpan);
   for (uint32_t i = 0; i < entry.dynamic_relocation_count; ++i) {
     const auto& field = tables->relocations[entry.first_dynamic_relocation + i];
     EXPECT_EQ(field.addend, static_cast<int64_t>(kOrigin));
     EXPECT_EQ(field.maximum_value, (UINT64_C(1) << 57) - kSpan);
+  }
+}
+
+std::string LoadTaskList(uint32_t records, uint32_t field, uint32_t width,
+                         uint32_t scratch = 0) {
+  return "fifo.load.list 0, 0, 0, 16 {capacity = 1, free_lock = 0, "
+         "tile_stride = 16, binding_stride = 0, period = 1, records = " +
+         std::to_string(records) +
+         ", value_column = 0, value_row = 3, value_extent = 512, "
+         "value_step = 1, value_count = 0, value_unit = 0, value_limit = 0, "
+         "value_limit_stride = 0, value_stride = 8, value_offset = " +
+         std::to_string(field) + ", value_width = " + std::to_string(width) +
+         ", value_program = @writer, via_offset = " + std::to_string(scratch) +
+         "}\n";
+}
+
+// The task writer borrows the last bytes of a selector core's SRAM.
+// Both runs of the consumer need those bytes, even when its code is resident.
+TEST_F(ControllerTest, RestoresBindingAddressesAfterTaskWriterAndOnReuse) {
+  const uint32_t capacity =
+      loom_xdna_array_tile_facts(&loom_aie4_partitions[2], {0, 3})
+          ->memory.local_capacity;
+  const std::string run =
+      "program.run @tile, 0, 3 {storage_bytes = " + std::to_string(capacity) +
+      "}\n";
+  const std::string slot = ", " + std::to_string(capacity - 8) + "\n";
+  const std::string source =
+      std::string(kTarget) + "@read() asm {\n" + run + "program.address 1" +
+      slot + LoadTaskList(4, 4, 4) + run + "program.address 2" + slot + R"(
+  return
+}
+aie4.target<core> @core
+low.func.def target<amd.xdna.aie4.core>(@core) abi(object_function) @writer() asm {
+  return
+}
+low.func.def target<amd.xdna.aie4.core>(@core) abi(object_function) @tile() asm {
+  return
+}
+)";
+  ModulePtr module;
+  IREE_ASSERT_OK(ParseModule(iree_make_cstring_view(source.c_str()), &module));
+  bool emitted = false;
+  IREE_ASSERT_OK(
+      Compile(module.get(), {}, nullptr, iree_allocator_system(), &emitted));
+  ASSERT_TRUE(emitted);
+  const auto target = iree_hal_amd_xdna_image_target_aie4(3, 6);
+  IREE_ASSERT_OK(iree_hal_amd_xdna_image_allocate(
+      artifact_.contents, &target, iree_allocator_system(), &image_));
+  const auto* tables = iree_hal_amd_xdna_image_tables(image_);
+  const auto& entry = tables->entries[0];
+  ASSERT_EQ(entry.dynamic_relocation_count, 3u);
+  const auto* fields = &tables->relocations[entry.first_dynamic_relocation];
+  EXPECT_EQ(fields[0].kind, IREE_XDNA_ELF_RELOCATION_KIND_SHIM_ADDRESS_57);
+  EXPECT_EQ(fields[0].source_ordinal, 0u);
+  for (uint32_t i : {1u, 2u}) {
+    EXPECT_EQ(fields[i].kind,
+              IREE_XDNA_ELF_RELOCATION_KIND_CONTROLLER_ADDRESS_64);
+    EXPECT_EQ(fields[i].source_ordinal, i);
   }
 }
 
@@ -1869,7 +1995,32 @@ TEST_F(ControllerTest, RejectsUnrepresentableOrConflictingFifos) {
       run +
       "fifo.load 0, 16, 0, 16 {capacity = 1, free_lock = 0, "
       "records = 24, period = 4, tile_stride = 16, binding_stride = 16, ";
+  const std::string chain =
+      run +
+      "fifo.load.chain 0, 2 {capacity = 2, free_lock = 0, "
+      "records = 65, tile_stride = 16}\n";
+  const std::string fixed =
+      "fifo.piece 0, 0, 8 {period = 1, binding_stride = 0}\n";
   for (const auto& schedule : {
+           chain + fixed,                  // Missing second piece.
+           chain + fixed + fixed + fixed,  // Unclaimed piece.
+           // The second piece cannot move all 65 records in one issue.
+           chain + fixed +
+               "fifo.piece 0, 16, 8 {period = 65, binding_stride = 8}\n",
+           // The start fits, but the final stride exceeds the address domain.
+           chain + fixed +
+               "fifo.piece 0, 144115188075855864, 8 "
+               "{period = 5, binding_stride = 8}\n",
+           run + LoadTaskList(4093, 4, 4),    // Four terminal tasks must fit.
+           run + LoadTaskList(1, 2, 4),       // Unaligned selector.
+           run + LoadTaskList(2, 4, 2),       // No half-word selector.
+           run + LoadTaskList(2, 130996, 8),  // Selector overlaps arguments.
+           run + LoadTaskList(4, 4, 4, 3145536),  // Token past column SRAM.
+           // Four packed tasks and four terminals occupy bytes [0,192).
+           // Their completion word conflicts even if no payload overlaps.
+           pair + LoadTaskList(4, 4, 4) + next + replay(192),
+           pair + replay(192) + next + LoadTaskList(4, 4, 4),
+           pair + LoadTaskList(4, 4, 4) + next + LoadTaskList(4, 4, 4, 192),
            run + link,                    // Missing receiving worker.
            pair + next + load(1) + link,  // Overlapping receive credits.
            pair + store + next + link,    // Outgoing engine already occupied.
@@ -1901,6 +2052,15 @@ TEST_F(ControllerTest, RejectsUnrepresentableOrConflictingFifos) {
            segments(16) + "records = 8, value_offset = 0}\n",
            segments(12) + "records = 8, value_offset = 0, words_offset = 4, "
                           "words_stride = 8}\n",
+           // Two runs of two words at an eight-word pitch reach byte 40.
+           // A fixed two-record segment adds its 16-byte binding stride.
+           segments(52) + "records = 8, value_offset = 0, word_d0_wrap = 2, "
+                          "word_d1_step = 8}\n",
+           segments(36) + "records = 8, value_offset = 0, word_d0_wrap = 2, "
+                          "word_d1_step = 8, words_offset = 4, "
+                          "words_stride = 8}\n",
+           segments() + "records = 8, value_offset = 0, word_d1_step = 8, "
+                        "words_offset = 4, words_stride = 8}\n",
            // A drain writes once. Its optional live word must be aligned.
            run + "fifo.drain.indexed" + selected + "}\n",
            run + "fifo.replay.indexed" + selected + ", words_offset = 2}\n",
@@ -1961,6 +2121,9 @@ TEST_F(ControllerTest, RejectsUnrepresentableOrConflictingFifos) {
   return
 }
 aie4.target<core> @core
+low.func.def target<amd.xdna.aie4.core>(@core) abi(object_function) @writer() asm {
+  return
+}
 low.func.def target<amd.xdna.aie4.core>(@core) abi(object_function) @tile() asm {
   %storage = storage {byte_length = 64, byte_alignment = 64} : low.storage<private>
   %scratch = storage_address %storage : low.storage<private> -> reg<aie4.p>

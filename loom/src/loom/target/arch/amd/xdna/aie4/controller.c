@@ -10,6 +10,7 @@
 #include "loom/ops/low/ops.h"
 #include "loom/target/arch/amd/xdna/aie4/array_descriptors.h"
 #include "loom/target/arch/amd/xdna/aie4/controller_dma.h"
+#include "loom/target/arch/amd/xdna/aie4/controller_list.h"
 #include "loom/target/arch/amd/xdna/aie4/controller_page.h"
 #include "loom/target/arch/amd/xdna/aie4/layout.h"
 #include "loom/target/arch/amd/xdna/aie4/shim.h"
@@ -18,6 +19,9 @@
 #include "loom/target/arch/amd/xdna/error_catalog.h"
 
 enum {
+  AIE4_ACCUMULATOR_CONTROL = 0xa1060,
+  AIE4_CASCADE_FROM_WEST = 1u,
+  AIE4_CASCADE_TO_EAST = 2u,
   AIE4_CORE_CONTROL = 0xa3000,
   AIE4_CORE_STATUS = 0xa3004,
   AIE4_CORE_ENABLE = 1u,
@@ -61,8 +65,14 @@ typedef struct loom_aie4_array_builder_t {
   uint32_t participants;
   // Remote barrier resource ordinal, alternating between zero and one.
   uint32_t barrier;
+  // Opening declaration of independent column sequences, or NULL.
+  const loom_op_t* column_begin;
   // Circuit planner reused after each group of transfers drains.
   loom_xdna_array_route_builder_t routes;
+  // Reused for the issuing column's temporary selector-to-SRAM circuit.
+  loom_xdna_array_route_builder_t writer_routes;
+  // Scratch plans for one group's selected shim engines, reused at joins.
+  loom_aie4_list_t* lists;
   // Switches with connected masters, indexed by physical tile.
   uint64_t connected_switches;
   // Shim, memory and compute switch state across successive drained groups.
@@ -188,14 +198,15 @@ static iree_status_t loom_aie4_disable_masters(loom_aie4_array_builder_t* job,
 // Between drained groups the controller is the sole writer of switch
 // configuration. Each flowing slave must reach exactly the requested masters:
 // even one extra, idle receiver can backpressure the whole multicast.
-static iree_status_t loom_aie4_establish_routes(loom_aie4_array_builder_t* job,
-                                                bool* out_crosses_columns) {
+static iree_status_t loom_aie4_establish_routes(
+    loom_aie4_array_builder_t* job,
+    const loom_xdna_array_route_builder_t* routes, bool* out_crosses_columns) {
   *out_crosses_columns = false;
   const loom_xdna_array_family_t* family = job->routes.family;
-  const uint32_t edges = (uint32_t)job->routes.route_count;
+  const uint32_t edges = (uint32_t)routes->route_count;
   uint64_t traversed = 0;
   for (uint32_t i = 0; i < edges; ++i) {
-    const loom_xdna_array_route_plan_t* edge = &job->routes.routes[i];
+    const loom_xdna_array_route_plan_t* edge = &routes->routes[i];
     const loom_xdna_tile_kind_t kind =
         loom_xdna_array_tile_facts(family, edge->coordinate)->kind;
     const iree_host_size_t tile =
@@ -295,11 +306,10 @@ static loom_aie4_endpoint_t loom_aie4_endpoint(
       .offset = offset};
 }
 
-static iree_status_t loom_aie4_bind_transfer(
-    loom_aie4_array_builder_t* job, bool ingress, uint32_t binding,
-    uint64_t external, loom_xdna_tile_coordinate_t coordinate, uint32_t local,
-    loom_aie4_transfer_t* transfer) {
-  const loom_xdna_array_family_t* family = job->routes.family;
+static iree_status_t loom_aie4_require_binding(loom_aie4_array_builder_t* job,
+                                               uint32_t binding,
+                                               uint64_t byte_length,
+                                               uint32_t access) {
   loom_aie4_program_t* program = job->program;
   // An omitted ABI layout infers the minimal dense binding table. Holes
   // have kind NONE and consume no address during invocation.
@@ -316,17 +326,34 @@ static iree_status_t loom_aie4_bind_transfer(
   argument->kind = IREE_XDNA_ELF_BINDING_KIND_BUFFER;
   argument->address_space = IREE_XDNA_ELF_BINDING_ADDRESS_SPACE_GLOBAL;
   argument->usage = IREE_XDNA_ELF_BINDING_USAGE_DEVICE_VISIBLE;
-  argument->access |= ingress ? IREE_XDNA_ELF_BINDING_ACCESS_READ
-                              : IREE_XDNA_ELF_BINDING_ACCESS_WRITE;
+  // A binding used only for its address still needs a device mapping.
+  // Once DMA uses the binding, the transfers alone define its permissions.
+  if (!argument->minimum_byte_length) {
+    argument->access = access ? access : IREE_XDNA_ELF_BINDING_ACCESS_READ;
+  } else {
+    argument->access |= access;
+  }
   argument->minimum_byte_length =
-      iree_max(argument->minimum_byte_length, external + transfer->shim.span);
+      iree_max(argument->minimum_byte_length, byte_length);
   argument->minimum_alignment = 4;
   argument->maximum_byte_offset = UINT64_MAX;
+  return iree_ok_status();
+}
+
+static iree_status_t loom_aie4_bind_transfer(
+    loom_aie4_array_builder_t* job, bool ingress, uint32_t binding,
+    uint64_t external, loom_xdna_tile_coordinate_t coordinate, uint32_t local,
+    loom_aie4_transfer_t* transfer) {
+  const loom_xdna_array_family_t* family = job->routes.family;
+  IREE_RETURN_IF_ERROR(loom_aie4_require_binding(
+      job, binding, external + transfer->origin.shim.span,
+      ingress ? IREE_XDNA_ELF_BINDING_ACCESS_READ
+              : IREE_XDNA_ELF_BINDING_ACCESS_WRITE));
   const loom_xdna_tile_coordinate_t shim = {coordinate.column, 0};
   transfer->endpoints[!ingress] = loom_aie4_endpoint(family, shim, 0);
   transfer->endpoints[ingress] = loom_aie4_endpoint(family, coordinate, local);
-  transfer->binding = (uint16_t)binding;
-  transfer->binding_offset = external;
+  transfer->origin.binding = (uint16_t)binding;
+  transfer->origin.offset = external;
   return iree_ok_status();
 }
 
@@ -365,7 +392,7 @@ static iree_status_t loom_aie4_prepare_transfer(
            ->dma;
   const iree_string_view_t reason =
       loom_aie4_plan_shim(request->module, op, shim, external, length, 1, 0, 0,
-                          &transfer->shim, NULL);
+                          &transfer->origin.shim, NULL);
   if (!iree_string_view_is_empty(reason)) {
     return loom_aie4_reject(request, op, reason);
   }
@@ -421,7 +448,8 @@ static iree_status_t loom_aie4_transfer_window(
           request, first, IREE_SV("a legal circuit between the shim and SRAM"));
     }
     bool crosses_columns = false;
-    IREE_RETURN_IF_ERROR(loom_aie4_establish_routes(job, &crosses_columns));
+    IREE_RETURN_IF_ERROR(
+        loom_aie4_establish_routes(job, &job->routes, &crosses_columns));
     if (crosses_columns) {
       IREE_RETURN_IF_ERROR(loom_aie4_synchronize(job));
     }
@@ -430,9 +458,9 @@ static iree_status_t loom_aie4_transfer_window(
       IREE_RETURN_IF_ERROR(
           loom_aie4_issue_transfers(&job->controllers[i], &batches[i], window));
     }
-    // Local routes are drained by their issuing controller. Independent
-    // waves only need to rendezvous at a shared route or the window's end.
-    if (crosses_columns || !pending) {
+    // The issuing controller drains local routes before reuse. Remote
+    // dependencies join at the end of the window or the enclosing region.
+    if (crosses_columns || (!pending && !job->column_begin)) {
       IREE_RETURN_IF_ERROR(loom_aie4_synchronize(job));
     }
   }
@@ -530,12 +558,16 @@ static bool loom_aie4_is_fifo(const loom_op_t* op) {
     case AIE4_ARRAY_DESCRIPTOR_REF_ARRAY_FIFO_REPLAY_INDEXED:
     case AIE4_ARRAY_DESCRIPTOR_REF_ARRAY_FIFO_DRAIN_INDEXED:
     case AIE4_ARRAY_DESCRIPTOR_REF_ARRAY_FIFO_LOAD_SEGMENTS:
+    case AIE4_ARRAY_DESCRIPTOR_REF_ARRAY_FIFO_LOAD_CHAIN:
+    case AIE4_ARRAY_DESCRIPTOR_REF_ARRAY_FIFO_LOAD_LIST:
     case AIE4_ARRAY_DESCRIPTOR_REF_ARRAY_FIFO_REPLAY:
     case AIE4_ARRAY_DESCRIPTOR_REF_ARRAY_FIFO_PRELOAD:
     case AIE4_ARRAY_DESCRIPTOR_REF_ARRAY_FIFO_RECEIVE:
     case AIE4_ARRAY_DESCRIPTOR_REF_ARRAY_FIFO_STORE:
     case AIE4_ARRAY_DESCRIPTOR_REF_ARRAY_FIFO_STORE_INDEXED:
     case AIE4_ARRAY_DESCRIPTOR_REF_ARRAY_FIFO_STORE_SEGMENTS:
+    case AIE4_ARRAY_DESCRIPTOR_REF_ARRAY_FIFO_STORE_CHAIN:
+    case AIE4_ARRAY_DESCRIPTOR_REF_ARRAY_FIFO_STORE_LIST:
     case AIE4_ARRAY_DESCRIPTOR_REF_ARRAY_FIFO_DRAIN:
     case AIE4_ARRAY_DESCRIPTOR_REF_ARRAY_FIFO_INTERLEAVE:
     case AIE4_ARRAY_DESCRIPTOR_REF_ARRAY_FIFO_SEND:
@@ -543,6 +575,37 @@ static bool loom_aie4_is_fifo(const loom_op_t* op) {
     default:
       return false;
   }
+}
+
+// Commands, completion tokens, and payloads are all live during the
+// group. Compare local DMA byte addresses regardless of declaration order.
+static bool loom_aie4_column_range_free(const loom_aie4_fifos_t* fifos,
+                                        uint32_t column, uint32_t base,
+                                        uint32_t begin, uint32_t end) {
+  for (uint64_t mask = fifos->lists; mask; mask &= mask - 1) {
+    const loom_aie4_list_t* list =
+        fifos->members[iree_math_count_trailing_zeros_u64(mask)].list;
+    if (list->tile.column == column && list->start * 4 < end &&
+        begin <= loom_aie4_list_token_word(list) * 4) {
+      return false;
+    }
+  }
+  for (uint64_t mask =
+           fifos->column_masks[0] | fifos->column_masks[1] | fifos->relays;
+       mask; mask &= mask - 1) {
+    const loom_aie4_fifo_t* prior =
+        &fifos->members[iree_math_count_trailing_zeros_u64(mask)];
+    const loom_aie4_endpoint_t* scratch =
+        &prior->transfer.endpoints[!prior->ingress];
+    const uint32_t start = base + scratch->offset;
+    const uint32_t bytes =
+        prior->transfer.memory_records * prior->transfer.remaining;
+    if (scratch->tile.column == column && start < end &&
+        begin < start + bytes) {
+      return false;
+    }
+  }
+  return true;
 }
 
 // A column allocation serves either one transfer before/after the group
@@ -577,7 +640,7 @@ static iree_status_t loom_aie4_bind_column(
   if ((offset & 3u) || packed_records > UINT32_MAX ||
       offset + packed_records * length > memory->memory.local_capacity ||
       (packed &&
-       (packed_records / fifo->transfer.shim.records_per_issue >
+       (packed_records / fifo->transfer.origin.shim.records_per_issue >
             loom_xdna_dma_queued_repetitions(shim) ||
         executions > loom_xdna_dma_queued_repetitions(&memory->dma)))) {
     return loom_aie4_reject(
@@ -597,20 +660,11 @@ static iree_status_t loom_aie4_bind_column(
                   "tile DMA dimensions, length and credits"));
     }
   }
-  for (uint64_t mask =
-           fifos->column_masks[0] | fifos->column_masks[1] | fifos->relays;
-       mask; mask &= mask - 1) {
-    const loom_aie4_fifo_t* prior =
-        &fifos->members[iree_math_count_trailing_zeros_u64(mask)];
-    const loom_aie4_endpoint_t* scratch =
-        &prior->transfer.endpoints[!prior->ingress];
-    const uint32_t end = scratch->offset + prior->transfer.memory_records *
-                                               prior->transfer.remaining;
-    if (scratch->tile.column == coordinate.column &&
-        scratch->offset < offset + bytes && offset < end) {
-      return loom_aie4_reject(request, op,
-                              IREE_SV("disjoint packed streams in a column"));
-    }
+  const uint32_t base = memory->memory.local_load_base;
+  if (!loom_aie4_column_range_free(fifos, coordinate.column, base,
+                                   base + offset, base + offset + bytes)) {
+    return loom_aie4_reject(request, op,
+                            IREE_SV("disjoint stream storage in a column"));
   }
   const loom_xdna_tile_coordinate_t column = {coordinate.column,
                                               memory->first_row};
@@ -651,13 +705,113 @@ static iree_status_t loom_aie4_bind_column(
   return iree_ok_status();
 }
 
+// Each shim descriptor advances its own iterator. The core receives or
+// sends their concatenation under one credit and advances once per record.
+static iree_status_t loom_aie4_prepare_fifo_chain(
+    const loom_target_emit_request_t* request, loom_aie4_array_builder_t* job,
+    const loom_op_t** command, bool ingress, const loom_xdna_tile_facts_t* tile,
+    const loom_xdna_dma_facts_t* shim, loom_aie4_core_usage_t* usage,
+    loom_aie4_fifos_t* fifos, bool* out_valid) {
+  const loom_op_t* head = *command;
+  const loom_named_attr_slice_t attributes = loom_low_op_attrs(head);
+#define CHAIN(name) loom_aie4_array_array_fifo_load_chain_##name(attributes).i64
+  const uint64_t records = (uint64_t)CHAIN(records);
+  const uint32_t count = (uint32_t)CHAIN(pieces);
+  const uint32_t local = (uint32_t)CHAIN(tile_offset);
+  const uint32_t capacity = (uint32_t)CHAIN(capacity);
+  const uint32_t tile_stride = (uint32_t)CHAIN(tile_stride);
+  const uint32_t free_lock = (uint32_t)CHAIN(free_lock);
+#undef CHAIN
+  if (!records || records > loom_xdna_dma_queued_repetitions(shim) ||
+      count < 2 || count > LOOM_AIE4_SHIM_POOL_SLOTS) {
+    return loom_aie4_reject(
+        request, head,
+        IREE_SV("a finite chain of two or more pieces in one shim pool"));
+  }
+  loom_aie4_shim_piece_t first;
+  loom_aie4_shim_piece_t* pieces = NULL;
+  IREE_RETURN_IF_ERROR(iree_arena_allocate_array(
+      job->arena, count - 1, sizeof(*pieces), (void**)&pieces));
+  uint32_t total = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    const loom_op_t* op = (*command)->next_op;
+    if (!op || !loom_low_op_isa(op) ||
+        loom_low_op_descriptor(op) !=
+            AIE4_ARRAY_DESCRIPTOR_REF_ARRAY_FIFO_PIECE) {
+      return loom_aie4_reject(
+          request, head, IREE_SV("each declared fifo.piece after the chain"));
+    }
+    *command = op;
+    const loom_named_attr_slice_t part = loom_low_op_attrs(op);
+#define PIECE(name) loom_aie4_array_array_fifo_piece_##name(part).i64
+    const uint32_t binding = (uint32_t)PIECE(binding);
+    const uint64_t offset = (uint64_t)PIECE(binding_offset);
+    const uint32_t length = (uint32_t)PIECE(length);
+    const uint32_t period = (uint32_t)PIECE(period);
+    const uint32_t stride = (uint32_t)PIECE(binding_stride);
+#undef PIECE
+    if (binding >= job->binding_limit || !period || records % period ||
+        !length || length > UINT32_MAX - total ||
+        ((length | offset | stride) & 3u)) {
+      return loom_aie4_reject(
+          request, op,
+          IREE_SV("complete word-aligned FIFO pieces in the binding"));
+    }
+    loom_aie4_shim_piece_t* piece = i ? &pieces[i - 1] : &first;
+    piece->binding = (uint16_t)binding;
+    piece->offset = offset;
+    piece->length = length;
+    const iree_string_view_t reason =
+        loom_aie4_plan_shim(request->module, op, shim, offset, length, period,
+                            stride, 0, &piece->shim, NULL);
+    if (!iree_string_view_is_empty(reason)) {
+      return loom_aie4_reject(request, op, reason);
+    }
+    if (i) {
+      IREE_RETURN_IF_ERROR(loom_aie4_require_binding(
+          job, binding, offset + piece->shim.span,
+          ingress ? IREE_XDNA_ELF_BINDING_ACCESS_READ
+                  : IREE_XDNA_ELF_BINDING_ACCESS_WRITE));
+    }
+    total += length;
+  }
+  loom_aie4_core_ring_t ring;
+  const iree_string_view_t error =
+      loom_aie4_plan_core_ring(tile, usage, ingress, local, total, capacity,
+                               tile_stride, free_lock, &ring);
+  if (!iree_string_view_is_empty(error)) {
+    return loom_aie4_reject(request, head, error);
+  }
+  loom_aie4_fifo_t* fifo = &fifos->members[fifos->count];
+  *fifo = (loom_aie4_fifo_t){
+      .transfer = {.remaining = total, .origin = first},
+      .pieces = pieces,
+      .index = {.segments = count},
+      .source = (uint8_t)fifos->count,
+      .ingress = ingress,
+      .cyclic = records > loom_xdna_dma_queued_repetitions(&tile->dma),
+  };
+  fifo->rings[ingress] = ring;
+  IREE_RETURN_IF_ERROR(loom_aie4_bind_transfer(job, ingress, first.binding,
+                                               first.offset, usage->tile, local,
+                                               &fifo->transfer));
+  fifo->transfer.endpoints[!ingress].repeats = (uint16_t)(records - 1);
+  fifo->transfer.endpoints[ingress].repeats =
+      fifo->cyclic ? 0 : (uint16_t)(records - 1);
+  ++fifos->count;
+  fifos->segmented = true;
+  *out_valid = true;
+  return iree_ok_status();
+}
+
 // The core's placement determines both the ring and its shim column.
 // A group must admit all its streams at once. Splitting one into a later
 // window could leave a running core waiting for that window forever.
 static iree_status_t loom_aie4_prepare_fifo(
     const loom_target_emit_request_t* request, loom_aie4_array_builder_t* job,
-    const loom_op_t* op, loom_aie4_core_usage_t* usage,
+    const loom_op_t** command, loom_aie4_core_usage_t* usage,
     loom_aie4_fifos_t* fifos, bool* out_valid) {
+  const loom_op_t* op = *command;
   const loom_xdna_tile_coordinate_t coordinate = usage->tile;
   const loom_xdna_array_family_t* family = job->routes.family;
   const loom_xdna_tile_facts_t* tile =
@@ -667,6 +821,13 @@ static iree_status_t loom_aie4_prepare_fifo(
            family, (loom_xdna_tile_coordinate_t){coordinate.column, 0})
            ->dma;
   const uint16_t descriptor = loom_low_op_descriptor(op);
+  if (descriptor == AIE4_ARRAY_DESCRIPTOR_REF_ARRAY_FIFO_LOAD_CHAIN ||
+      descriptor == AIE4_ARRAY_DESCRIPTOR_REF_ARRAY_FIFO_STORE_CHAIN) {
+    return loom_aie4_prepare_fifo_chain(
+        request, job, command,
+        descriptor == AIE4_ARRAY_DESCRIPTOR_REF_ARRAY_FIFO_LOAD_CHAIN, tile,
+        shim, usage, fifos, out_valid);
+  }
   const bool receive =
       descriptor == AIE4_ARRAY_DESCRIPTOR_REF_ARRAY_FIFO_RECEIVE;
   const bool send = descriptor == AIE4_ARRAY_DESCRIPTOR_REF_ARRAY_FIFO_SEND;
@@ -679,6 +840,9 @@ static iree_status_t loom_aie4_prepare_fifo(
       selected ||
       descriptor == AIE4_ARRAY_DESCRIPTOR_REF_ARRAY_FIFO_LOAD_SEGMENTS ||
       descriptor == AIE4_ARRAY_DESCRIPTOR_REF_ARRAY_FIFO_STORE_SEGMENTS;
+  const bool list =
+      descriptor == AIE4_ARRAY_DESCRIPTOR_REF_ARRAY_FIFO_LOAD_LIST ||
+      descriptor == AIE4_ARRAY_DESCRIPTOR_REF_ARRAY_FIFO_STORE_LIST;
   const bool preload =
       descriptor == AIE4_ARRAY_DESCRIPTOR_REF_ARRAY_FIFO_PRELOAD;
   const bool replay =
@@ -687,6 +851,7 @@ static iree_status_t loom_aie4_prepare_fifo(
       receive || replay ||
       descriptor == AIE4_ARRAY_DESCRIPTOR_REF_ARRAY_FIFO_REPLAY_INDEXED ||
       descriptor == AIE4_ARRAY_DESCRIPTOR_REF_ARRAY_FIFO_LOAD ||
+      descriptor == AIE4_ARRAY_DESCRIPTOR_REF_ARRAY_FIFO_LOAD_LIST ||
       descriptor == AIE4_ARRAY_DESCRIPTOR_REF_ARRAY_FIFO_LOAD_SEGMENTS ||
       descriptor == AIE4_ARRAY_DESCRIPTOR_REF_ARRAY_FIFO_LOAD_INDEXED;
   const loom_named_attr_slice_t attributes = loom_low_op_attrs(op);
@@ -771,11 +936,43 @@ static iree_status_t loom_aie4_prepare_fifo(
   }
   const uint32_t binding_length = interleave ? 2 * length : length;
   loom_aie4_replay_t traversal = {.windows = 1, .visits = 1};
-  if (!segmented) {
+  if (list) {
+    const uint32_t limit = family->column_count *
+                           (LOOM_AIE4_SHIM_SENDERS + LOOM_AIE4_SHIM_RECEIVERS);
+    const uint32_t index = iree_math_count_ones_u64(fifos->lists);
+    if (index == limit) {
+      return loom_aie4_reject(request, op,
+                              IREE_SV("one shim engine per task list"));
+    }
+    if (!job->lists) {
+      IREE_RETURN_IF_ERROR(iree_arena_allocate_array(
+          job->arena, limit, sizeof(*job->lists), (void**)&job->lists));
+      IREE_RETURN_IF_ERROR(loom_xdna_array_route_builder_initialize(
+          family, family->row_count, job->arena, &job->writer_routes));
+    }
+    fifo->list = &job->lists[index];
     const iree_string_view_t reason =
-        loom_aie4_plan_shim(request->module, op, shim, external, binding_length,
-                            period, binding_stride, records,
-                            &fifo->transfer.shim, replay ? &traversal : NULL);
+        loom_aie4_plan_list(request->module, family, op, coordinate.column,
+                            external, period, binding_stride, records, fifo);
+    if (!iree_string_view_is_empty(reason)) {
+      return loom_aie4_reject(request, op, reason);
+    }
+    const uint32_t base =
+        loom_xdna_array_tile_kind_facts(family, LOOM_XDNA_TILE_KIND_MEMORY)
+            ->memory.local_load_base;
+    if (!loom_aie4_column_range_free(
+            fifos, coordinate.column, base, fifo->list->start * 4,
+            (loom_aie4_list_token_word(fifo->list) + 1) * 4)) {
+      return loom_aie4_reject(request, op,
+                              IREE_SV("disjoint stream storage in a column"));
+    }
+    fifos->lists |= UINT64_C(1) << fifos->count;
+    fifos->segmented = true;
+  } else if (!segmented) {
+    const iree_string_view_t reason = loom_aie4_plan_shim(
+        request->module, op, shim, external, binding_length, period,
+        binding_stride, records, &fifo->transfer.origin.shim,
+        replay ? &traversal : NULL);
     if (!iree_string_view_is_empty(reason)) {
       return loom_aie4_reject(request, op, reason);
     }
@@ -790,9 +987,10 @@ static iree_status_t loom_aie4_prepare_fifo(
     const loom_aie4_index_kind_t kind = selected    ? LOOM_AIE4_INDEX_COLUMN
                                         : segmented ? LOOM_AIE4_INDEX_SEGMENTS
                                                     : LOOM_AIE4_INDEX_ORIGIN;
-    const iree_string_view_t reason = loom_aie4_plan_index(
-        request->module, family, op, shim, external, length, period,
-        binding_stride, records, kind, &fifo->transfer.shim, &fifo->index);
+    const iree_string_view_t reason =
+        loom_aie4_plan_index(request->module, family, op, shim, external,
+                             length, period, binding_stride, records, kind,
+                             &fifo->transfer.origin.shim, &fifo->index);
     if (!iree_string_view_is_empty(reason)) {
       return loom_aie4_reject(request, op, reason);
     }
@@ -802,15 +1000,15 @@ static iree_status_t loom_aie4_prepare_fifo(
   }
   IREE_RETURN_IF_ERROR(loom_aie4_bind_transfer(
       job, ingress, binding, external, coordinate, local, &fifo->transfer));
-  fifo->cyclic = fifo->index.words_address ||
+  fifo->cyclic = list || fifo->index.words_address ||
                  records > loom_xdna_dma_queued_repetitions(&tile->dma);
   fifo->transfer.endpoints[ingress].repeats =
       fifo->cyclic ? 0 : (uint16_t)(records - 1);
-  const uint32_t per_issue = fifo->transfer.shim.records_per_issue;
+  const uint32_t per_issue = fifo->transfer.origin.shim.records_per_issue;
   const bool packed = selected || preload ||
                       (replay && traversal.windows == 1) ||
                       descriptor == AIE4_ARRAY_DESCRIPTOR_REF_ARRAY_FIFO_DRAIN;
-  if (!packed) {
+  if (!packed && !list) {
     const uint64_t executions =
         records / (segmented ? fifo->index.segments : traversal.visits) /
         per_issue;
@@ -859,7 +1057,8 @@ static iree_status_t loom_aie4_column_transfers(
     transfer->endpoints[!side].repeats = 0;
     transfer->endpoints[side] = loom_aie4_endpoint(family, shim, 0);
     transfer->endpoints[side].repeats =
-        (uint16_t)(transfer->memory_records / transfer->shim.records_per_issue -
+        (uint16_t)(transfer->memory_records /
+                       transfer->origin.shim.records_per_issue -
                    1);
   }
   return loom_aie4_transfer_window(request, job, first, window,
@@ -874,16 +1073,29 @@ static void loom_aie4_reset_core(loom_aie4_page_builder_t* page,
                    AIE4_CORE_RESET, 0);
 }
 
+typedef struct loom_aie4_worker_address_t {
+  // Next address in the order declared for this run.
+  struct loom_aie4_worker_address_t* next;
+  // Configuration address of the eight-byte slot in compute SRAM.
+  uint32_t destination;
+  // Invocation binding supplying the address.
+  uint32_t binding;
+} loom_aie4_worker_address_t;
+
 typedef struct loom_aie4_placement_t {
   // Configuration aperture used to enable, join and reset this core.
   uint32_t base;
   // Configuration address of the first byte of core data memory.
   uint32_t data_base;
-  // First instruction byte to install, or zero for resident instructions.
+  // First instruction byte in the core program aperture.
   uint32_t program_base;
   // Controller that owns this core's program, data and control apertures.
   uint32_t controller;
-  // Worker whose instructions or data still need installation.
+  // Cache entry for the instruction image currently on this tile.
+  const loom_aie4_worker_image_t** installed;
+  // Address slots to initialize even when the instructions remain resident.
+  loom_aie4_worker_address_t* addresses;
+  // Worker required for the coming run.
   const loom_aie4_worker_image_t* install;
   // Engines and locks reserved by this worker and its connected peers.
   loom_aie4_core_usage_t usage;
@@ -895,11 +1107,26 @@ static iree_status_t loom_aie4_install_workers(
     loom_aie4_array_builder_t* job, uint32_t count,
     loom_aie4_placement_t* placements, loom_aie4_pending_program_t* deferred) {
   for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t controller = placements[i].controller;
+    // A task writer can borrow this core's SRAM until it joins. Populate
+    // each run's slots here, independently of instruction image reuse.
+    if (placements[i].addresses) {
+      const loom_xdna_tile_coordinate_t shim = {placements[i].usage.tile.column,
+                                                0};
+      const uint64_t maximum =
+          loom_xdna_array_tile_facts(job->routes.family, shim)
+              ->dma.address_maximum;
+      for (const loom_aie4_worker_address_t* slot = placements[i].addresses;
+           slot; slot = slot->next) {
+        IREE_RETURN_IF_ERROR(loom_aie4_install_address(
+            &job->controllers[controller], slot->destination, slot->binding,
+            maximum));
+      }
+    }
     const loom_aie4_worker_image_t* image = placements[i].install;
-    if (!image) {
+    if (!image || (*placements[i].installed == image && !image->data_count)) {
       continue;
     }
-    const uint32_t controller = placements[i].controller;
     loom_aie4_page_builder_t* page = &job->controllers[controller].page;
     loom_aie4_pending_program_t* pending =
         deferred ? &deferred[controller] : NULL;
@@ -910,8 +1137,9 @@ static iree_status_t loom_aie4_install_workers(
     for (uint32_t j = i; j < count; ++j) {
       if (placements[j].install == image &&
           placements[j].controller == controller) {
-        if (placements[j].program_base) {
+        if (*placements[j].installed != image) {
           programs[program_count++] = placements[j].program_base;
+          *placements[j].installed = image;
         }
         tiles[tile_count++] = placements[j].data_base;
         placements[j].install = NULL;
@@ -936,11 +1164,42 @@ static iree_status_t loom_aie4_install_workers(
   return iree_ok_status();
 }
 
+typedef struct loom_aie4_group_tiles_t {
+  // Occupied physical tiles in column-major order.
+  uint64_t occupied;
+  // Tiles that read the cascade port during this launch.
+  uint64_t receivers;
+  // Tiles that write the cascade port during this launch.
+  uint64_t senders;
+} loom_aie4_group_tiles_t;
+
+// In the first column every receive must come from the north. This leaves
+// exactly the sends to the east, fixing the west inputs of the next column.
+// Repeating the rule gives the only possible pairing, including turns.
+static bool loom_aie4_pair_cascades(const loom_xdna_array_family_t* family,
+                                    const loom_aie4_group_tiles_t* tiles,
+                                    uint64_t* out_east) {
+  const uint32_t rows = family->row_count;
+  const uint64_t slice = (UINT64_C(1) << rows) - 1;
+  uint64_t west = 0;
+  for (uint32_t c = 0; c < family->column_count; ++c) {
+    const uint64_t receivers = (tiles->receivers >> (c * rows)) & slice;
+    const uint64_t senders = (tiles->senders >> (c * rows)) & slice;
+    const uint64_t south = (receivers & ~west) << 1;
+    if ((west & ~receivers) || (south & ~senders)) {
+      return false;
+    }
+    west = senders & ~south;
+    *out_east |= west << (c * rows);
+  }
+  return !west;
+}
+
 static iree_status_t loom_aie4_prepare_worker(
     const loom_target_emit_request_t* request, loom_aie4_array_builder_t* job,
-    loom_aie4_workers_t* workers, const loom_op_t** command, uint64_t* occupied,
-    loom_aie4_fifos_t* fifos, loom_aie4_placement_t* placement,
-    bool* out_prepared) {
+    loom_aie4_workers_t* workers, const loom_op_t** command,
+    loom_aie4_group_tiles_t* tiles, loom_aie4_fifos_t* fifos,
+    loom_aie4_placement_t* placement, bool* out_prepared) {
   const loom_op_t* op = *command;
   const loom_xdna_array_family_t* family = job->routes.family;
   const loom_named_attr_slice_t attributes = loom_low_op_attrs(op);
@@ -958,7 +1217,7 @@ static iree_status_t loom_aie4_prepare_worker(
         request, op, IREE_SV("a compute tile in the selected partition"));
   }
   const uint64_t bit = loom_aie4_tile_bit(family, coord);
-  if (*occupied & bit) {
+  if (tiles->occupied & bit) {
     return loom_aie4_reject(
         request, op, IREE_SV("distinct compute tiles in a program group"));
   }
@@ -1000,26 +1259,54 @@ static iree_status_t loom_aie4_prepare_worker(
     IREE_RETURN_IF_ERROR(loom_aie4_reserve(page, 32, 0));
     loom_aie4_reset_core(page, base);
   }
-  const bool load_program = *installed != image;
   *placement = (loom_aie4_placement_t){
       .base = base,
       .controller = controller,
       .data_base = base + tile->memory.data_configuration_offset,
-      .program_base =
-          load_program ? base + tile->memory.program_configuration_offset : 0,
-      .install = load_program || image->data_count ? image : NULL,
+      .program_base = base + tile->memory.program_configuration_offset,
+      .installed = installed,
+      .install = image,
       .usage = {.tile = coord, .resident_capacity = image->resident_capacity}};
-  *installed = image;
+  loom_aie4_worker_address_t** address = &placement->addresses;
+  while ((*command)->next_op && loom_low_op_isa((*command)->next_op) &&
+         loom_low_op_descriptor((*command)->next_op) ==
+             AIE4_ARRAY_DESCRIPTOR_REF_ARRAY_PROGRAM_ADDRESS) {
+    *command = (*command)->next_op;
+    const loom_named_attr_slice_t slot = loom_low_op_attrs(*command);
+    const uint32_t binding =
+        (uint32_t)loom_aie4_array_array_program_address_binding(slot).i64;
+    const uint64_t offset =
+        (uint64_t)loom_aie4_array_array_program_address_tile_offset(slot).i64;
+    if (binding >= job->binding_limit || offset % 8 || offset + 8 > resident) {
+      return loom_aie4_reject(
+          request, *command,
+          IREE_SV("a declared binding and an aligned eight-byte slot "
+                  "in the core's reserved storage"));
+    }
+    IREE_RETURN_IF_ERROR(loom_aie4_require_binding(job, binding, 0, 0));
+    IREE_RETURN_IF_ERROR(
+        iree_arena_allocate(job->arena, sizeof(**address), (void**)address));
+    **address = (loom_aie4_worker_address_t){
+        .destination = placement->data_base + (uint32_t)offset,
+        .binding = binding};
+    address = &(*address)->next;
+  }
   while (loom_aie4_is_fifo((*command)->next_op)) {
     *command = (*command)->next_op;
     bool valid = false;
     IREE_RETURN_IF_ERROR(loom_aie4_prepare_fifo(
-        request, job, *command, &placement->usage, fifos, &valid));
+        request, job, command, &placement->usage, fifos, &valid));
     if (!valid) {
       return iree_ok_status();
     }
   }
-  *occupied |= bit;
+  tiles->occupied |= bit;
+  if (image->cascade & LOOM_AIE4_CASCADE_RECEIVE) {
+    tiles->receivers |= bit;
+  }
+  if (image->cascade & LOOM_AIE4_CASCADE_SEND) {
+    tiles->senders |= bit;
+  }
   *out_prepared = true;
   return iree_ok_status();
 }
@@ -1070,6 +1357,76 @@ static iree_string_view_t loom_aie4_prepare_link(
   return iree_string_view_empty();
 }
 
+// The active list is prepared while the payload group is still stopped.
+// A selector may be on a consumer tile. Stage only commands into column
+// SRAM, join the finite receive, and return the core to its next worker.
+static iree_status_t loom_aie4_write_list(
+    const loom_target_emit_request_t* request, loom_aie4_array_builder_t* job,
+    loom_aie4_workers_t* workers, const loom_aie4_fifo_t* fifo,
+    bool* out_valid) {
+  const loom_aie4_list_t* list = fifo->list;
+  const loom_xdna_array_family_t* family = job->routes.family;
+  const loom_xdna_tile_coordinate_t coord = list->tile;
+  const loom_xdna_tile_facts_t* tile =
+      loom_xdna_array_tile_facts(family, coord);
+  const loom_attribute_t entry =
+      loom_aie4_array_array_fifo_load_list_value_program(
+          loom_low_op_attrs(list->op));
+  const loom_aie4_worker_image_t* image = NULL;
+  IREE_RETURN_IF_ERROR(loom_aie4_worker_image(request, workers, list->op,
+                                              loom_attr_as_symbol(entry),
+                                              &tile->memory, &image));
+  if (!image) {
+    return iree_ok_status();
+  }
+  if (image->resident_capacity != tile->memory.local_capacity ||
+      image->cascade) {
+    return loom_aie4_reject(
+        request, list->op,
+        IREE_SV("a task writer without private data or cascade ports"));
+  }
+  loom_xdna_array_route_builder_t* routes = &job->writer_routes;
+  loom_xdna_array_route_builder_reset(routes);
+  loom_xdna_array_route_tree_t tree = {0};
+  const loom_xdna_tile_coordinate_t memory = {coord.column, 1};
+  const uint8_t channel = list->receiver;
+  if (!loom_xdna_array_route_stream(
+          routes, 0, &tree, coord, LOOM_XDNA_STREAM_PORT_CORE, 0, memory,
+          LOOM_XDNA_STREAM_PORT_DMA, channel, false)) {
+    return loom_aie4_reject(
+        request, list->op,
+        IREE_SV("a circuit from the selector core to column SRAM"));
+  }
+  bool crosses_columns;
+  IREE_RETURN_IF_ERROR(
+      loom_aie4_establish_routes(job, routes, &crosses_columns));
+  loom_aie4_controller_t* controller =
+      &job->controllers[loom_aie4_controller_index(job, coord.column)];
+  loom_aie4_page_builder_t* page = &controller->page;
+  const uint32_t base = loom_xdna_array_tile_address(family, coord, 0);
+  const loom_aie4_worker_image_t** installed =
+      &job->installed[coord.column][coord.row - tile->first_row];
+  if (!*installed) {
+    IREE_RETURN_IF_ERROR(loom_aie4_reserve(page, 32, 0));
+    loom_aie4_reset_core(page, base);
+  }
+  if (*installed != image) {
+    const uint32_t address = base + tile->memory.program_configuration_offset;
+    IREE_RETURN_IF_ERROR(
+        loom_aie4_install_bytes(page, 1, &address, 0, image->contents));
+    *installed = image;
+  }
+  IREE_RETURN_IF_ERROR(loom_aie4_receive_list(controller, fifo, channel));
+  loom_aie4_masked(page, AIE4_MASK_WRITE32, base + AIE4_CORE_CONTROL,
+                   AIE4_CORE_ENABLE, AIE4_CORE_ENABLE);
+  loom_aie4_masked(page, AIE4_MASK_POLL32, base + AIE4_CORE_STATUS,
+                   AIE4_CORE_DONE, AIE4_CORE_DONE);
+  loom_aie4_join_list_writer(page, list, channel);
+  loom_aie4_reset_core(page, base);
+  *out_valid = true;
+  return iree_ok_status();
+}
+
 // A standalone run is a group of one. Prepare every program before
 // enabling any core. The enables and DONE polls fit on one page so page
 // loading never interrupts the launch of a group.
@@ -1081,12 +1438,12 @@ static iree_status_t loom_aie4_run_workers(
   const uint32_t controllers = job->program->controller_count;
   uint32_t core_bytes[LOOM_AIE4_COLUMN_LIMIT] = {0};
   uint32_t count = 1;
-  uint64_t occupied = 0;
+  loom_aie4_group_tiles_t tiles = {0};
   loom_aie4_placement_t placements[LOOM_AIE4_CORE_LIMIT];
   loom_aie4_fifos_t fifos;
   fifos.count = 0;
   fifos.column_masks[0] = fifos.column_masks[1] = 0;
-  fifos.relays = fifos.unpaired = 0;
+  fifos.lists = fifos.relays = fifos.unpaired = 0;
   memset(fifos.next_lock, 0, sizeof(fifos.next_lock));
   fifos.segmented = false;
   if (loom_low_op_descriptor(op) ==
@@ -1110,9 +1467,8 @@ static iree_status_t loom_aie4_run_workers(
                               IREE_SV("one program.run per group member"));
     }
     bool prepared = false;
-    IREE_RETURN_IF_ERROR(loom_aie4_prepare_worker(request, job, workers, &op,
-                                                  &occupied, &fifos,
-                                                  &placements[i], &prepared));
+    IREE_RETURN_IF_ERROR(loom_aie4_prepare_worker(
+        request, job, workers, &op, &tiles, &fifos, &placements[i], &prepared));
     if (!prepared) {
       return iree_ok_status();
     }
@@ -1124,6 +1480,31 @@ static iree_status_t loom_aie4_run_workers(
   if (fifos.unpaired) {
     return loom_aie4_reject(request, first,
                             IREE_SV("one fifo.send per fifo.interleave"));
+  }
+  uint64_t east = 0;
+  const uint64_t cascade = tiles.receivers | tiles.senders;
+  if (cascade) {
+    const loom_xdna_array_family_t* family = job->routes.family;
+    if (!loom_aie4_pair_cascades(family, &tiles, &east)) {
+      return loom_aie4_reject(
+          request, first,
+          IREE_SV("paired cascade ports in one program group, with each "
+                  "receiver immediately south or east of its sender"));
+    }
+    const uint64_t west = east << family->row_count;
+    for (uint32_t i = 0; i < count; ++i) {
+      const loom_aie4_placement_t* placement = &placements[i];
+      const uint64_t bit = loom_aie4_tile_bit(family, placement->usage.tile);
+      if (!(cascade & bit)) {
+        continue;
+      }
+      loom_aie4_page_builder_t* page =
+          &job->controllers[placement->controller].page;
+      IREE_RETURN_IF_ERROR(loom_aie4_reserve(page, 12, 0));
+      loom_aie4_write(page, placement->base + AIE4_ACCUMULATOR_CONTROL,
+                      ((bit & west) ? AIE4_CASCADE_FROM_WEST : 0) |
+                          ((bit & east) ? AIE4_CASCADE_TO_EAST : 0));
+    }
   }
   while (op && loom_low_op_isa(op) &&
          loom_low_op_descriptor(op) ==
@@ -1138,8 +1519,10 @@ static iree_status_t loom_aie4_run_workers(
   }
   loom_aie4_fifo_plan_t plans[LOOM_AIE4_COLUMN_LIMIT] = {0};
   loom_aie4_pending_program_t pending[LOOM_AIE4_COLUMN_LIMIT] = {0};
-  IREE_RETURN_IF_ERROR(loom_aie4_install_workers(
-      job, count, placements, fifos.segmented ? pending : NULL));
+  if (!fifos.lists) {
+    IREE_RETURN_IF_ERROR(loom_aie4_install_workers(
+        job, count, placements, fifos.segmented ? pending : NULL));
+  }
   bool crosses_columns = false;
   if (fifos.count) {
     if (fifos.column_masks[0]) {
@@ -1155,6 +1538,11 @@ static iree_status_t loom_aie4_run_workers(
     uint8_t (*slots)[LOOM_AIE4_SHIM_POOLS] = fifos.segmented ? pools : NULL;
     loom_xdna_array_route_tree_t trees[LOOM_AIE4_FIFO_LIMIT];
     loom_xdna_array_route_builder_reset(&job->routes);
+    if (fifos.lists &&
+        !loom_aie4_reserve_requests(&job->routes, &engines[0], &fifos)) {
+      return loom_aie4_reject(request, first,
+                              IREE_SV("one request path per task list"));
+    }
     for (uint32_t i = 0; i < fifos.count; ++i) {
       loom_aie4_fifo_t* fifo = &fifos.members[i];
       if (fifo->source == i) {
@@ -1189,7 +1577,28 @@ static iree_status_t loom_aie4_run_workers(
           job, relay->transfer.endpoints[0].tile.column);
       loom_aie4_add_relay(&plans[owner], f, fifo);
     }
-    IREE_RETURN_IF_ERROR(loom_aie4_establish_routes(job, &crosses_columns));
+    if (fifos.lists) {
+      if (!loom_aie4_connect_lists(job->routes.family, engines[1], &fifos)) {
+        return loom_aie4_reject(request, first,
+                                IREE_SV("one token receiver and credit lock "
+                                        "per task list"));
+      }
+      for (uint64_t mask = fifos.lists; mask; mask &= mask - 1) {
+        const loom_aie4_fifo_t* fifo =
+            &fifos.members[iree_math_count_trailing_zeros_u64(mask)];
+        bool valid = false;
+        IREE_RETURN_IF_ERROR(
+            loom_aie4_write_list(request, job, workers, fifo, &valid));
+        if (!valid) {
+          return iree_ok_status();
+        }
+      }
+      IREE_RETURN_IF_ERROR(loom_aie4_close_circuits(job));
+      IREE_RETURN_IF_ERROR(
+          loom_aie4_install_workers(job, count, placements, pending));
+    }
+    IREE_RETURN_IF_ERROR(
+        loom_aie4_establish_routes(job, &job->routes, &crosses_columns));
     if (crosses_columns && fifos.relays) {
       // An early relay may start moving data while core BDs are installed.
       IREE_RETURN_IF_ERROR(loom_aie4_synchronize(job));
@@ -1209,11 +1618,19 @@ static iree_status_t loom_aie4_run_workers(
   // Keep launch, DONE and teardown together. A group starts only after
   // installation and joins before any resources can be reused. On local
   // circuits every consumer is already DONE when its sender is reset.
+  crosses_columns |= east != 0;
   const uint32_t barriers =
-      job->participants ? 1 + (count > 1) + crosses_columns : 0;
+      job->participants && (!job->column_begin || crosses_columns)
+          ? 1 + (count > 1) + crosses_columns
+          : 0;
+  const bool join = barriers != 0;
   for (uint32_t c = 0; c < controllers; ++c) {
     const uint32_t bytes = core_bytes[c] + barriers * AIE4_REMOTE_BARRIER_BYTES;
     if (fifos.count) {
+      if (plans[c].lists) {
+        IREE_RETURN_IF_ERROR(loom_aie4_start_lists(&job->controllers[c].page,
+                                                   &fifos, plans[c].lists));
+      }
       IREE_RETURN_IF_ERROR(loom_aie4_start_fifos(&job->controllers[c], &fifos,
                                                  &plans[c], bytes));
     } else {
@@ -1221,7 +1638,7 @@ static iree_status_t loom_aie4_run_workers(
           loom_aie4_reserve(&job->controllers[c].page, bytes, 0));
     }
   }
-  if (count > 1) {
+  if (count > 1 && join) {
     IREE_RETURN_IF_ERROR(loom_aie4_synchronize(job));
   }
   for (uint32_t i = 0; i < count; ++i) {
@@ -1240,6 +1657,9 @@ static iree_status_t loom_aie4_run_workers(
   }
   if (fifos.count) {
     for (uint32_t c = 0; c < controllers; ++c) {
+      if (plans[c].lists) {
+        loom_aie4_join_lists(&job->controllers[c].page, &fifos, plans[c].lists);
+      }
       loom_aie4_finish_fifos(&job->controllers[c], &fifos, &plans[c]);
     }
   }
@@ -1247,7 +1667,15 @@ static iree_status_t loom_aie4_run_workers(
     loom_aie4_reset_core(&job->controllers[placements[i].controller].page,
                          placements[i].base);
   }
-  IREE_RETURN_IF_ERROR(loom_aie4_synchronize(job));
+  for (uint32_t c = 0; c < controllers; ++c) {
+    if (plans[c].lists) {
+      IREE_RETURN_IF_ERROR(loom_aie4_stop_lists(&job->controllers[c].page,
+                                                &fifos, plans[c].lists));
+    }
+  }
+  if (join) {
+    IREE_RETURN_IF_ERROR(loom_aie4_synchronize(job));
+  }
   if (fifos.column_masks[1]) {
     return loom_aie4_column_transfers(request, job, first, &fifos, 1,
                                       out_valid);
@@ -1330,9 +1758,39 @@ iree_status_t loom_aie4_build_controller(
       return loom_aie4_reject(request, op,
                               IREE_SV("a finite AIE4 controller instruction"));
     }
+    if (loom_low_op_descriptor(op) ==
+        AIE4_ARRAY_DESCRIPTOR_REF_ARRAY_COLUMN_BEGIN) {
+      if (job.column_begin) {
+        return loom_aie4_reject(request, op,
+                                IREE_SV("unnested column regions"));
+      }
+      job.column_begin = op;
+      continue;
+    }
+    if (loom_low_op_descriptor(op) ==
+        AIE4_ARRAY_DESCRIPTOR_REF_ARRAY_COLUMN_END) {
+      if (!job.column_begin) {
+        return loom_aie4_reject(request, op,
+                                IREE_SV("a matching column.begin"));
+      }
+      job.column_begin = NULL;
+      IREE_RETURN_IF_ERROR(loom_aie4_synchronize(&job));
+      continue;
+    }
     if (loom_aie4_is_fifo(op)) {
       return loom_aie4_reject(request, op,
                               IREE_SV("a program.run to own each FIFO"));
+    }
+    if (loom_low_op_descriptor(op) ==
+        AIE4_ARRAY_DESCRIPTOR_REF_ARRAY_FIFO_PIECE) {
+      return loom_aie4_reject(request, op,
+                              IREE_SV("a FIFO chain to own each piece"));
+    }
+    if (loom_low_op_descriptor(op) ==
+        AIE4_ARRAY_DESCRIPTOR_REF_ARRAY_PROGRAM_ADDRESS) {
+      return loom_aie4_reject(request, op,
+                              IREE_SV("program.address after its program.run "
+                                      "and before any FIFO declarations"));
     }
     if (loom_low_op_descriptor(op) ==
             AIE4_ARRAY_DESCRIPTOR_REF_ARRAY_PROGRAM_RUN ||
@@ -1351,6 +1809,10 @@ iree_status_t loom_aie4_build_controller(
     if (!valid) {
       return iree_ok_status();
     }
+  }
+  if (job.column_begin) {
+    return loom_aie4_reject(request, job.column_begin,
+                            IREE_SV("a matching column.end"));
   }
   IREE_RETURN_IF_ERROR(loom_aie4_close_circuits(&job));
   for (uint32_t c = 0; c < controller_count; ++c) {

@@ -21,3 +21,32 @@ func.def public @empty() {
   func.call @require(%c0, %diagnostic) : (i32, buffer)
   func.return
 }
+
+func.def public @diagnostic(%fail: i32) -> (i64, error {role = raised}, error) {
+  %problem = error.constant<invalid_argument> "diagnostic" : error
+  %c0 = scalar.constant 0 : i32
+  %ok = scalar.cmpi eq, %fail, %c0 : i32
+  cfg.cond_br %ok, ^result, ^raise
+^result:
+  %number = scalar.constant 42 : i64
+  %none = error.none : error
+  func.return %number, %none, %problem : i64, error, error
+^raise:
+  %absent_number, %absent_problem = error.poison %problem : error -> (i64, error)
+  func.return %absent_number, %problem, %absent_problem : i64, error, error
+}
+
+func.def public abi(vm_function, {may_yield = true}) @delayed() -> (error {role = raised}) {
+  %ok = error.none : error
+  func.return %ok : error
+}
+
+type.decl import("vm", "buffer") @Buffer
+
+func.decl import("input", "buffer_at") @selected_buffer(%ordinal: index, %count: index, %items: view<[%count]xref<@Buffer>> {access = read}) -> (buffer)
+
+func.def public @select_input(%ordinal: index, %count: index, %items: view<[%count]xref<@Buffer>> {access = read}) -> (error {role = raised}, buffer) {
+  %item = func.call @selected_buffer(%ordinal, %count, %items) : (index, index, view<[%count]xref<@Buffer>>) -> (buffer)
+  %ok = error.none : error
+  func.return %ok, %item : error, buffer
+}

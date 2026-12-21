@@ -166,9 +166,9 @@ typedef struct loom_pipeline_transport_window_t {
   int64_t byte_stride;
 } loom_pipeline_transport_window_t;
 
-// Each transfer borrows one record at a fixed projection. The other endpoint
-// traverses an enclosing allocation or a longer-lived record. The admission
-// determines the copy direction. Loop scopes preserve repeated phase order.
+// One projection of a borrowed record. The other endpoint traverses an
+// enclosing allocation or longer-lived record. A single admission may own
+// several ordered copies, with independent addresses and one completion.
 typedef struct loom_pipeline_transport_phase_t {
   // Destination reservation or source acquisition for each transfer.
   const loom_channel_plan_action_t* admission;
@@ -196,6 +196,9 @@ typedef struct loom_pipeline_transport_phase_t {
   int64_t record_byte_offset;
   // Innermost natural loop containing this phase, or LOOP_NEST_NONE.
   uint16_t scope;
+  // Length of the slice of projections sharing this admission, in copy
+  // order. Only a single-phase transport can own trailing projections.
+  uint32_t piece_count;
 } loom_pipeline_transport_phase_t;
 
 // A field of a scalar or regularly spaced entries in one borrowed record.
@@ -208,17 +211,21 @@ typedef struct loom_pipeline_transport_field_t {
   uint32_t width;
 } loom_pipeline_transport_field_t;
 
-// Each displacement starts a FIFO traversal. A second field can supply its
-// exclusive loop bound. Targets without a hardware realization execute the
-// transfer worker, including its original loads.
+// A borrowed record can select a prefix of a list, a byte displacement
+// for each segment, and a prefix of records within each segment. Targets
+// without a native realization execute the transfer worker itself.
 typedef struct loom_pipeline_indexed_transport_t {
   // Record progression relative to the loaded displacement.
   loom_pipeline_transport_phase_t phase;
   // One outer read held for the entire phase.
   const loom_channel_plan_action_t* acquisition;
-  // Scalar load supplying the displacement before the first record.
+  // Load selecting a segment, its displacement if present.
   const loom_op_t* load;
-  // Byte displacement of each independent traversal.
+  // Exclusive bound of the outer selection loop, loaded once if present.
+  loom_pipeline_transport_field_t count;
+  // Units of the outer bound per selected segment.
+  uint64_t count_step;
+  // Optional byte displacement of each independent traversal.
   loom_pipeline_transport_field_t displacement;
   // Optional loaded upper bound of the innermost counted loop.
   loom_pipeline_transport_field_t limit;
@@ -226,17 +233,21 @@ typedef struct loom_pipeline_indexed_transport_t {
   uint64_t step;
   // Proven divisor of the loaded bound. May exceed the induction step.
   uint64_t limit_multiple;
-  // Exact number of displacement fields visited by the worker.
+  // Maximum number of segments, exact when count is absent.
   uint64_t segments;
   // Inclusive lower bound on the displacement in the address expression.
   int64_t minimum;
   // Inclusive upper bound on the displacement in the address expression.
   int64_t maximum;
+  // Proven divisor of every selected byte displacement.
+  uint64_t displacement_multiple;
   // Independent consumers of each complete input record when this worker
   // immediately copies the published record to other FIFOs.
   const loom_channel_identity_t* const* destinations;
   // Number of copies per record. Zero leaves the transfer on its own FIFO.
   iree_host_size_t destination_count;
+  // The selected inner prefix can have no records.
+  bool limit_may_be_empty;
 } loom_pipeline_indexed_transport_t;
 
 // One source lifetime feeding independently published records in ordered
@@ -277,9 +288,8 @@ typedef struct loom_pipeline_transport_t {
   // Complete borrowed-input lifetime and address proof, or NULL when the
   // sequence needs more general instruction execution. Borrowed from arena.
   const loom_pipeline_transport_input_t* input;
-  // One acquire/copy/wait/release phase to an enclosing destination, visited
-  // once or repeatedly. A selected output borrows the indexed phase and
-  // carries its displacement through the destination exclusivity proof.
+  // One independently acquired record, split among one or more destinations
+  // in transfer order. A selected output borrows the indexed phase.
   const loom_pipeline_transport_phase_t* output;
   // Source-record cohorts whose complete ownership is transferred through
   // channel.copy. Empty for ordinary instruction-executing channel use.
@@ -312,8 +322,8 @@ typedef struct loom_pipeline_transport_t {
   // repeated body; NULL for straight-line or nonuniform scoped execution.
   // Borrowed from the worker's retained CFG snapshot.
   const loom_value_fact_induction_t* induction;
-  // External source roots stay stable until this worker completes, including
-  // the effects of every strand whose construction can coexist with it.
+  // Every external source byte read by this worker stays stable across all
+  // constructions that can coexist with it. Other bytes may be outputs.
   bool sources_stable;
   // Each output record has sole access to its external bytes until this
   // construction joins. External writes must finish before that join.
@@ -324,7 +334,7 @@ typedef struct loom_pipeline_transport_t {
   bool batches_in_order;
 } loom_pipeline_transport_t;
 
-// One independently advancing FIFO endpoint and an enclosing memory view.
+// One independently advancing FIFO endpoint and its enclosing memory views.
 // Retained source records and ordered phases have a wider ownership interval.
 static inline const loom_pipeline_transport_phase_t*
 loom_pipeline_transport_single_phase(
@@ -440,6 +450,9 @@ typedef struct loom_pipeline_worker_t {
   // positive execution count has an exact trip count. NULL when block counts
   // are unavailable.
   const uint64_t* loop_trip_bounds;
+  // Locally variable trip counts, independent of how often an outer loop
+  // enters the header. NULL when all finite trips are exact.
+  const bool* variable_trips;
 } loom_pipeline_worker_t;
 
 // Exact invocations per block when all paths and loop trips are fixed.

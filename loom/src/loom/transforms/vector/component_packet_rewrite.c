@@ -8,6 +8,7 @@
 
 #include <string.h>
 
+#include "iree/base/internal/math.h"
 #include "loom/ir/module.h"
 #include "loom/ops/vector/ops.h"
 #include "loom/ops/vector/scalarization.h"
@@ -16,6 +17,16 @@
 #include "loom/transforms/vector/packet_legalization.h"
 #include "loom/transforms/vector/packet_materialization.h"
 #include "loom/transforms/vector/packet_window.h"
+#include "loom/util/fact_table.h"
+
+// A use in another block or nested region pins the computation here.
+static loom_op_t* loom_vector_component_first_use(loom_op_t* producer,
+                                                  loom_op_t* user,
+                                                  loom_op_t* first) {
+  loom_op_t* limit =
+      user->parent_block == producer->parent_block ? user : producer;
+  return !first || limit->block_ordinal < first->block_ordinal ? limit : first;
+}
 
 // The original component means no external user yet, and INVALID rules out
 // joining another component. Mark every result that escapes this computation.
@@ -41,12 +52,8 @@ static uint32_t loom_vector_component_classify_uses(
     }
     record->escapes = true;
     if (first_use) {
-      // A use in another block or nested region pins the computation here.
-      loom_op_t* limit =
-          user->parent_block == record->op->parent_block ? user : record->op;
-      if (!*first_use || limit->block_ordinal < (*first_use)->block_ordinal) {
-        *first_use = limit;
-      }
+      *first_use =
+          loom_vector_component_first_use(record->op, user, *first_use);
     }
     if (consumer == LOOM_VECTOR_COMPONENT_INDEX_INVALID ||
         (destination != record->component_index && destination != consumer)) {
@@ -794,9 +801,12 @@ IREE_ATTRIBUTE_COLD void loom_vector_component_classify_window_widths(
     }
   }
   // A read and a selection per packet plus the join fit directly for
-  // every window of a smaller expression.
-  if (record->lane_count >
-      lanes * ((LOOM_VECTOR_PACKET_STATIC_OP_LIMIT - 1u) / 2u)) {
+  // smaller expressions. Shared narrowings may still have a target load
+  // width that avoids moving the entire input between register banks.
+  if ((shared_conversion && lanes < result_lanes &&
+       policy->conversion_load_lanes) ||
+      record->lane_count >
+          lanes * ((LOOM_VECTOR_PACKET_STATIC_OP_LIMIT - 1u) / 2u)) {
     record->window_packet_lanes = (uint16_t)lanes;
     record->result_packet_lanes = (uint16_t)result_lanes;
     record->shared_conversion = shared_conversion;
@@ -829,6 +839,7 @@ void loom_vector_component_record_window(loom_vector_component_plan_t* plan,
 
 typedef enum loom_vector_window_placement_e {
   LOOM_VECTOR_WINDOW_RETAIN,
+  LOOM_VECTOR_WINDOW_CAPTURE,
   LOOM_VECTOR_WINDOW_PROJECT,
   LOOM_VECTOR_WINDOW_COMPACT,
 } loom_vector_window_placement_t;
@@ -861,12 +872,15 @@ static loom_vector_window_placement_t loom_vector_component_window_placement(
   }
 
   const uint32_t result_width = record->result_packet_lanes;
-  // Preserve native conversion widths when every window can select and
-  // store its packets directly. A cut inside a conversion packet would
-  // otherwise force both of its fragments to be legalized separately.
+  // Each window budgets a selection and a transfer per packet. Keep the
+  // native conversion shared across cuts. Narrowing can capture whole
+  // converted packets at the original read.
+  const uint32_t transfers = LOOM_VECTOR_PACKET_STATIC_OP_LIMIT / 2u;
   if (record->shared_conversion &&
-      demand.full_window_width <=
-          result_width * (LOOM_VECTOR_PACKET_STATIC_OP_LIMIT / 2u)) {
+      demand.full_window_width <= result_width * transfers) {
+    if (width < result_width) {
+      return LOOM_VECTOR_WINDOW_CAPTURE;
+    }
     return LOOM_VECTOR_WINDOW_RETAIN;
   }
   // Reserve the tuple join. A suffix may require scalar reads followed
@@ -896,6 +910,258 @@ static loom_vector_window_placement_t loom_vector_component_window_placement(
     }
   }
   return LOOM_VECTOR_WINDOW_COMPACT;
+}
+
+typedef struct loom_vector_deferred_conversion_t {
+  // Pure packet computation. Erased operations remain arena-owned.
+  loom_op_t* op;
+  // Next snapshot with a packet held in its input bank.
+  struct loom_vector_deferred_conversion_t* next;
+} loom_vector_deferred_conversion_t;
+
+void loom_vector_component_place_conversions(
+    const loom_module_t* module,
+    const loom_vector_component_deferrals_t* deferrals) {
+  for (const loom_vector_deferred_conversion_t* conversion =
+           deferrals->conversions;
+       conversion; conversion = conversion->next) {
+    loom_op_t* op = conversion->op;
+    if (iree_any_bit_set(op->flags, LOOM_OP_FLAG_DEAD)) {
+      continue;
+    }
+    const loom_value_t* result =
+        loom_module_value(module, loom_op_const_results(op)[0]);
+    loom_op_t* first = NULL;
+    const loom_use_t* use = NULL;
+    loom_value_for_each_use(result, use) {
+      first =
+          loom_vector_component_first_use(op, loom_use_user_op(*use), first);
+    }
+    if (first && first != op) {
+      loom_block_move_before(op, first);
+    }
+  }
+}
+
+// A snapshot filling the vector bank leaves no room for store addresses or
+// unaligned cuts. Keep the last complete packet exclusive to a large window
+// in the input bank until that window consumes it. Small straddling slices
+// must name just their contributing packets. Otherwise a live aggregate
+// forces every conversion to finish before the first store.
+IREE_ATTRIBUTE_COLD static iree_status_t
+loom_vector_component_reserve_snapshot_packet(
+    loom_vector_component_plan_t* plan, loom_value_id_t result,
+    const loom_value_id_t* packets, uint32_t width, uint32_t lanes) {
+  static_assert(LOOM_VECTOR_PACKET_STATIC_OP_LIMIT <= 64,
+                "snapshot packet sets fit in one word");
+  loom_rewriter_t* rewriter = plan->context->rewriter;
+  const loom_module_t* module = rewriter->module;
+  uint64_t covered = 0;
+  uint64_t excluded = 0;
+  // Replacing a use removes it from the indexed list. Walk from the end.
+  for (uint32_t i = loom_module_value(module, result)->use_count; i; --i) {
+    const loom_value_t* value = loom_module_value(module, result);
+    loom_op_t* slice = loom_use_user_op(loom_value_uses(value)[i - 1u]);
+    const uint32_t begin = loom_vector_slice_static_offsets(slice).i64_array[0];
+    const loom_value_id_t window = loom_vector_slice_result(slice);
+    const loom_type_t type = loom_module_value_type(module, window);
+    const uint32_t end = begin + loom_type_dim_static_size_at(type, 0);
+    const uint32_t first = begin / width;
+    const uint32_t last = (end - 1u) / width;
+    const uint32_t count = last - first + 1u;
+    const uint64_t selected = iree_math_mask_low_bits_u64(UINT64_MAX, count)
+                              << first;
+    if (loom_target_vector_packet_policy_requires_packets(
+            plan->context->vector_packet_policy, type)) {
+      excluded |= covered & selected;
+      if (begin % width) {
+        excluded |= UINT64_C(1) << first;
+      }
+      if (end % width) {
+        excluded |= UINT64_C(1) << last;
+      }
+      covered |= selected;
+      continue;
+    }
+    excluded |= selected;
+    if (first == last) {
+      continue;
+    }
+    loom_builder_set_before(&rewriter->builder, slice);
+    const uint32_t extent = iree_min(count * width, lanes - first * width);
+    loom_op_t* source = NULL;
+    IREE_RETURN_IF_ERROR(loom_vector_concat_build(
+        &rewriter->builder, 0, packets + first, count,
+        loom_vector_packet_type(type, extent), slice->location, &source));
+    loom_value_id_t replacement = loom_vector_concat_result(source);
+    if (extent != end - begin) {
+      const int64_t offset = begin % width;
+      loom_op_t* part = NULL;
+      IREE_RETURN_IF_ERROR(
+          loom_vector_slice_build(&rewriter->builder, replacement, NULL, 0,
+                                  &offset, 1, type, slice->location, &part));
+      replacement = loom_vector_slice_result(part);
+    }
+    IREE_RETURN_IF_ERROR(
+        loom_rewriter_copy_value_name(rewriter, window, replacement));
+    IREE_RETURN_IF_ERROR(loom_rewriter_replace_all_uses_and_erase(
+        rewriter, slice, &replacement, 1));
+  }
+  const uint64_t available = covered & ~excluded;
+  if (available) {
+    const loom_value_id_t packet = packets[iree_math_floor_log2_u64(available)];
+    loom_vector_component_deferrals_t* deferrals = plan->callbacks.deferrals;
+    loom_vector_deferred_conversion_t* conversion = NULL;
+    IREE_RETURN_IF_ERROR(iree_arena_allocate(
+        deferrals->arena, sizeof(*conversion), (void**)&conversion));
+    conversion->op = loom_value_def_op(loom_module_value(module, packet));
+    conversion->next = deferrals->conversions;
+    deferrals->conversions = conversion;
+  }
+  return iree_ok_status();
+}
+
+// A pure unary conversion can follow each piece of its single-use load.
+// Finish the snapshot at the read, before any intervening writes.
+IREE_ATTRIBUTE_COLD static iree_status_t
+loom_vector_component_capture_conversion(
+    loom_vector_component_plan_t* plan,
+    const loom_vector_component_record_t* record,
+    uint32_t* out_rewritten_op_count) {
+  loom_target_legalization_context_t* context = plan->context;
+  const loom_module_t* module = context->module;
+  loom_op_t* op = record->op;
+  const loom_value_id_t operand = loom_op_const_operands(op)[0];
+  const loom_value_t* input = loom_module_value(module, operand);
+  loom_op_t* load =
+      loom_value_is_block_arg(input) ? NULL : loom_value_def_op(input);
+  if (!load || !loom_vector_load_isa(load) ||
+      load->parent_block != op->parent_block ||
+      !loom_value_has_single_use(input) ||
+      loom_value_has_attribute_uses(input) ||
+      loom_module_value_has_type_uses(module, operand) ||
+      iree_any_bit_set(loom_vector_load_memory_flags(load),
+                       LOOM_MEMORY_ACCESS_FLAG_VOLATILE)) {
+    return iree_ok_status();
+  }
+
+  // Choose a register carrier that can consume several input transfers
+  // and fill at least one result transfer. Each computation has one
+  // matching read, with no tuple of wide inputs to join or slice.
+  const loom_type_t input_type = input->type;
+  const loom_value_id_t result = loom_op_const_results(op)[0];
+  const loom_type_t result_type = loom_module_value_type(module, result);
+  const uint32_t lanes = record->lane_count;
+  const loom_target_vector_packet_policy_t* policy =
+      context->vector_packet_policy;
+  const uint32_t preferred =
+      policy->conversion_load_lanes
+          ? policy->conversion_load_lanes(context->descriptor_set,
+                                          loom_type_element_type(input_type),
+                                          loom_type_element_type(result_type))
+          : 0;
+  bool uniform = preferred && context->fact_table;
+  for (uint16_t i = 0; uniform && i < load->operand_count; ++i) {
+    uniform = loom_value_facts_is_subgroup_uniform(
+        loom_value_fact_table_lookup_at(context->fact_table, module,
+                                        loom_op_const_operands(load)[i], load));
+  }
+  // Early capture retires a uniform input in its original bank. Keep varying
+  // transfers together so they can all issue before consumption.
+  if (!uniform && lanes <= record->window_packet_lanes *
+                               (LOOM_VECTOR_PACKET_STATIC_OP_LIMIT / 2u)) {
+    return iree_ok_status();
+  }
+  const uint32_t limit =
+      iree_min(loom_vector_component_expansion_op_limit(policy),
+               LOOM_VECTOR_PACKET_STATIC_OP_LIMIT);
+  // Use the target's narrowing carrier unless the snapshot needs a wider one.
+  uint32_t width = lanes <= preferred * limit ? preferred : 0;
+  for (uint8_t i = 0; !width && i < policy->native_lane_count_count; ++i) {
+    const uint32_t candidate = policy->native_lane_counts[i];
+    if (candidate < record->result_packet_lanes) {
+      break;
+    }
+    if (!loom_target_vector_packet_policy_requires_packets(
+            policy, loom_vector_packet_type(input_type, candidate))) {
+      width = candidate;
+    }
+  }
+  if (!width || width >= lanes) {
+    return iree_ok_status();
+  }
+  loom_vector_memory_footprint_t footprint;
+  loom_vector_packet_memory_t memory;
+  if (!loom_vector_memory_footprint_describe(NULL, module, load, &footprint) ||
+      footprint.kind != LOOM_VECTOR_MEMORY_FOOTPRINT_DENSE ||
+      !loom_vector_packet_memory_select(module, load, &footprint, lanes,
+                                        &memory)) {
+    return iree_ok_status();
+  }
+  if (lanes > width * limit) {
+    // Several individually bounded windows can exhaust the whole snapshot
+    // budget. Project them so load legalization can stage the input once.
+    IREE_RETURN_IF_ERROR(loom_vector_component_project_windows(plan, record));
+    ++*out_rewritten_op_count;
+    return iree_ok_status();
+  }
+  loom_rewriter_t* rewriter = context->rewriter;
+  loom_builder_t* builder = &rewriter->builder;
+  const uint64_t before = rewriter->created_op_count;
+  const uint64_t erased_before = rewriter->erased_op_count;
+  loom_builder_set_before(builder, load);
+  loom_value_id_t packets[LOOM_VECTOR_PACKET_STATIC_OP_LIMIT];
+  uint32_t count = 0;
+  iree_status_t status = iree_ok_status();
+  for (uint32_t offset = 0; offset < lanes && iree_status_is_ok(status);
+       offset += width) {
+    const uint32_t size = iree_min(width, lanes - offset);
+    loom_value_id_t read;
+    loom_rewriter_set_operation_creation_source(rewriter, load);
+    status = loom_vector_packet_read_window(
+        builder, load, &memory, offset,
+        loom_vector_packet_type(input_type, size), &read);
+    if (iree_status_is_ok(status)) {
+      loom_rewriter_set_operation_creation_source(rewriter, op);
+      status = loom_vector_component_build_packet(
+          builder, op, loom_vector_packet_type(result_type, size), &read,
+          &packets[count++]);
+    }
+  }
+  if (iree_status_is_ok(status) && uniform && policy->vector_register_units) {
+    const loom_low_reg_class_t* bank =
+        &context->descriptor_set->reg_classes[policy->vector_register_class];
+    const uint32_t capacity =
+        (uint32_t)bank->allocatable_count * bank->alloc_unit_bits;
+    const uint32_t bits = loom_vector_packet_element_bit_count(
+        policy, loom_type_element_type(result_type));
+    if (capacity && ((uint64_t)lanes + width) * bits > capacity) {
+      status = loom_vector_component_reserve_snapshot_packet(
+          plan, result, packets, width, lanes);
+      loom_builder_set_before(builder, load);
+    }
+  }
+  loom_op_t* concat = NULL;
+  if (iree_status_is_ok(status)) {
+    status = loom_vector_concat_build(builder, 0, packets, count, result_type,
+                                      op->location, &concat);
+  }
+  loom_rewriter_set_operation_creation_source(rewriter, NULL);
+  IREE_RETURN_IF_ERROR(status);
+  const loom_value_id_t replacement = loom_vector_concat_result(concat);
+  IREE_RETURN_IF_ERROR(
+      loom_rewriter_copy_value_name(rewriter, result, replacement));
+  IREE_RETURN_IF_ERROR(
+      loom_rewriter_replace_all_uses_and_erase(rewriter, op, &replacement, 1));
+  IREE_RETURN_IF_ERROR(loom_rewriter_erase(rewriter, load));
+  const uint32_t erased = (uint32_t)(rewriter->erased_op_count - erased_before);
+  *out_rewritten_op_count += erased;
+  if (plan->callbacks.rewritten_fn) {
+    IREE_RETURN_IF_ERROR(plan->callbacks.rewritten_fn(
+        plan->callbacks.user_data, op, &record->authored_query_result,
+        rewriter->created_op_count - before, erased));
+  }
+  return iree_ok_status();
 }
 
 // The consumer inherited its limiting width from these inputs. Pack at
@@ -940,6 +1206,10 @@ IREE_ATTRIBUTE_COLD static iree_status_t loom_vector_component_plan_windows(
       loom_vector_component_window_placement(plan, record);
   if (placement == LOOM_VECTOR_WINDOW_RETAIN) {
     return iree_ok_status();
+  }
+  if (placement == LOOM_VECTOR_WINDOW_CAPTURE) {
+    return loom_vector_component_capture_conversion(plan, record,
+                                                    out_rewritten_op_count);
   }
   if (placement == LOOM_VECTOR_WINDOW_COMPACT) {
     // Pack only if the selections, computation and final join all fit.

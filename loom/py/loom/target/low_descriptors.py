@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import Enum, IntEnum
 from pathlib import Path
 from types import MappingProxyType
 
@@ -197,6 +197,7 @@ class EffectFlag(CEnum):
     ORDERED = "LOOM_LOW_EFFECT_FLAG_ORDERED"
     DEPENDENCY = "LOOM_LOW_EFFECT_FLAG_DEPENDENCY"
     SUPPORTS_NON_TEMPORAL = "LOOM_LOW_EFFECT_FLAG_SUPPORTS_NON_TEMPORAL"
+    PRESERVES_REGISTER_STATE = "LOOM_LOW_EFFECT_FLAG_PRESERVES_REGISTER_STATE"
 
 
 class StorageLeaseKind(CEnum):
@@ -876,6 +877,8 @@ class DescriptorSet:
     resources: tuple[Resource, ...]
     schedule_classes: tuple[ScheduleClass, ...]
     descriptors: tuple[Descriptor, ...]
+    # Optional names for wire formats and their shared immediate readers.
+    encoding_formats: type[IntEnum] | None = field(kw_only=True, default=None)
     # First descriptor indexed by source key for contract lookup.
     _descriptors_by_key: Mapping[str, Descriptor] = field(
         init=False, repr=False, compare=False, hash=False

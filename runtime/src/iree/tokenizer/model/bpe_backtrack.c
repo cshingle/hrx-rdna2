@@ -147,16 +147,28 @@ static iree_host_size_t iree_tokenizer_bpe_boundary_atom_length(
   return length == 1 ? 0 : length;
 }
 
+// Both ends of this atom are known. Only the terminal ID matters, even
+// if the trie contains spellings that end partway through a scalar.
+static int32_t iree_tokenizer_bpe_atom_id(
+    const iree_tokenizer_bpe_model_t* model, const uint8_t* data,
+    iree_host_size_t length) {
+  iree_tokenizer_trie_cursor_t cursor;
+  iree_tokenizer_trie_cursor_reset(&cursor, model->trie);
+  for (iree_host_size_t i = 0; i < length; ++i) {
+    if (!iree_tokenizer_trie_cursor_advance(&cursor, data[i])) {
+      return -1;
+    }
+  }
+  return iree_tokenizer_trie_cursor_token_id(&cursor);
+}
+
 iree_host_size_t iree_tokenizer_bpe_find_split(
-    const iree_tokenizer_model_t* base_model, iree_string_view_t input,
-    bool complete) {
-  const iree_tokenizer_bpe_model_t* model =
-      (const iree_tokenizer_bpe_model_t*)base_model;
+    const iree_tokenizer_bpe_model_t* model, iree_string_view_t input) {
   const iree_host_size_t limit = model->backtrack_stack_capacity;
   // A new segment would get its own suffix or whole-word override.
   if (model->end_of_word_suffix_length ||
       iree_any_bit_set(model->flags, IREE_TOKENIZER_BPE_FLAG_IGNORE_MERGES) ||
-      input.size < 2 || (complete && input.size <= limit)) {
+      input.size < 2) {
     return 0;
   }
   const bool byte_level =
@@ -183,16 +195,14 @@ iree_host_size_t iree_tokenizer_bpe_find_split(
       continue;
     }
 
-    int32_t left =
-        iree_tokenizer_bpe_match_prefix(model, data + start, left_size, true)
-            .token_id;
+    int32_t left = iree_tokenizer_bpe_atom_id(model, data + start, left_size);
     int32_t right =
-        iree_tokenizer_bpe_match_prefix(model, data + split, right_size, true)
-            .token_id;
-    if (left < 0 || right < 0) {
+        left < 0 ? -1
+                 : iree_tokenizer_bpe_atom_id(model, data + split, right_size);
+    if (right < 0) {
       // A missing atom might disappear, fuse with an unknown, or merge
       // under another spelling. Only isolated byte IDs guarantee a break.
-      if (model->isolated_byte_fallback) {
+      if (model->missing_atom == IREE_TOKENIZER_BPE_MISSING_ISOLATED_BYTES) {
         return split;
       }
       continue;
@@ -247,23 +257,33 @@ bool iree_tokenizer_bpe_backtrack_encode(
   while (position < segment_size) {
     bool accepted = false;
     if (candidate.token_id < 0) {
-      if (!model->isolated_byte_fallback) {
+      if (model->missing_atom == IREE_TOKENIZER_BPE_MISSING_DROP && !count) {
+        // At the start of a proven window there is no left symbol to merge
+        // across the gap. Keep the byte origin of the first surviving ID.
+        position += iree_any_bit_set(model->flags,
+                                     IREE_TOKENIZER_BPE_FLAG_BYTE_LEVEL_INPUT)
+                        ? 1
+                        : iree_tokenizer_bpe_character_length(
+                              segment_data + position, segment_size - position);
+      } else if (model->missing_atom ==
+                 IREE_TOKENIZER_BPE_MISSING_ISOLATED_BYTES) {
+        // Each byte is already a final token. Freeze the stack through this
+        // character so neither neighbor is compared with the merge history
+        // of the literal spelling "<0xHH>".
+        iree_host_size_t end =
+            position + iree_tokenizer_bpe_character_length(
+                           segment_data + position, segment_size - position);
+        for (; position < end; ++position) {
+          stack[count++] = (iree_tokenizer_bpe_backtrack_entry_t){
+              .token_id = model->byte_fallback_token[segment_data[position]],
+              .start_byte = (uint16_t)position,
+              .end_byte = (uint16_t)(position + 1),
+          };
+        }
+        committed = count;
+      } else {
         return false;
       }
-      // No literal seed. Each byte is already a final token. Freeze the
-      // stack through this character so neither neighbor is compared with
-      // the merge history of the literal spelling "<0xHH>".
-      iree_host_size_t end =
-          position + iree_tokenizer_bpe_character_length(
-                         segment_data + position, segment_size - position);
-      for (; position < end; ++position) {
-        stack[count++] = (iree_tokenizer_bpe_backtrack_entry_t){
-            .token_id = model->byte_fallback_token[segment_data[position]],
-            .start_byte = (uint16_t)position,
-            .end_byte = (uint16_t)(position + 1),
-        };
-      }
-      committed = count;
       accepted = true;
     }
     const int32_t previous =
@@ -369,22 +389,37 @@ static bool iree_tokenizer_bpe_can_cut(
 
 iree_host_size_t iree_tokenizer_bpe_backtrack_window(
     const iree_tokenizer_bpe_model_t* model, iree_tokenizer_bpe_state_t* state,
-    const uint8_t* data, iree_host_size_t size) {
+    const uint8_t* data, iree_host_size_t size, bool complete) {
   // A suffix changes the last atom. Leave it for the explicit merge path.
   iree_host_size_t window_size =
       iree_min(model->backtrack_stack_capacity,
                model->end_of_word_suffix_length ? size - 1 : size);
+  bool interior = !complete || window_size < size;
   const bool byte_level =
       iree_any_bit_set(model->flags, IREE_TOKENIZER_BPE_FLAG_BYTE_LEVEL_INPUT);
-  if (window_size < size && !byte_level) {
+  if (interior && !byte_level) {
     window_size -= iree_unicode_utf8_incomplete_tail_length((const char*)data,
                                                             window_size);
   }
   const iree_host_size_t max_token_length =
       iree_tokenizer_vocab_max_token_length(model->vocab);
-  if (window_size < size &&
-      (!max_token_length || max_token_length > window_size / 4)) {
+  if (interior && (!max_token_length || max_token_length > window_size / 4)) {
     return 0;
+  }
+  if (interior) {
+    // A missing predecessor at the end of the window bypasses the path
+    // search below. Probe at most two UTF-8 scalar widths so a long
+    // vocabulary spelling cannot turn this into a second linear scan.
+    const iree_host_size_t tail =
+        window_size -
+        2 * iree_min(max_token_length, IREE_UNICODE_UTF8_MAX_BYTE_LENGTH);
+    const iree_host_size_t split = iree_tokenizer_bpe_find_split(
+        model,
+        iree_make_string_view((const char*)data + tail, window_size - tail));
+    if (split) {
+      window_size = tail + split;
+      interior = false;
+    }
   }
   iree_tokenizer_bpe_prefix_t prefix = iree_tokenizer_bpe_match_prefix(
       model, data, window_size, /*ignore_merges=*/false);
@@ -392,15 +427,27 @@ iree_host_size_t iree_tokenizer_bpe_backtrack_window(
                                            prefix)) {
     return 0;
   }
-  if (window_size == size) {
-    return size;
+  if (!interior) {
+    return window_size;
+  }
+  if (!state->emit_end) {
+    // Every atom disappeared. Leave the final atom of an open view with
+    // the producer so it can deliver a nonempty end of segment.
+    if (window_size == size) {
+      --window_size;
+      if (!byte_level) {
+        window_size -= iree_unicode_utf8_incomplete_tail_length(
+            (const char*)data, window_size);
+      }
+    }
+    return window_size;
   }
 
   // Each prefix of the stack is canonical in isolation. It composes with
   // the true remainder if their adjacent merge histories are compatible.
-  // Backtracking covered the window with literal atoms or isolated fallback.
-  // ByteLevel only expands spellings. Looking ahead by the maximum spelling
-  // length therefore covers every possible next token.
+  // From the first symbol onward the stack covers literal atoms or isolated
+  // fallback. ByteLevel only expands spellings. Looking ahead by the maximum
+  // spelling length therefore covers every possible next token.
   iree_tokenizer_bpe_backtrack_entry_t* stack =
       iree_tokenizer_bpe_state_backtrack_stack(state, model);
   // Leave at least two spellings to resolve competing first tokens. Work

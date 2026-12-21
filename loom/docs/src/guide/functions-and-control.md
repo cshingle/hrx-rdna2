@@ -100,7 +100,7 @@ Modifiers sit on the definition or declaration whose behavior they constrain:
 | `public` | The symbol is visible outside the module. Absence means private. |
 | `pure` | The function is deterministic and has no memory effects. |
 | `readonly` | The function may read memory deterministically but cannot write, order memory, allocate unique identities, converge, or have other observable payload effects. |
-| `nothrow` | No deliberate raise can escape the function. It can return an error value, handle a raise, suspend, or fail terminally. |
+| `throws` | A deliberate raise can escape to the caller. Without it, the function must handle any such raise locally. |
 | `host` / `device` | The calling convention and intended execution domain. |
 | `inline` | The current IR stage must remove the callable boundary. |
 | `noinline` | The current IR stage preserves the callable boundary. |
@@ -154,14 +154,18 @@ cannot move it across an interfering write. An omitted effect modifier is
 conservative until canonicalization or another whole-module analysis proves a
 stronger contract.
 
-`nothrow` is independent of `pure` and `readonly`. An opaque callee with no
-`nothrow` promise can raise even when its result is unused. A declaration and
-the definition that satisfies it must agree on the promise. On a
-[`template.decl`](../reference/dialects/template/ops/decl.md), the promise
-applies to every implementation of the family. Verification reports
-`STRUCTURE/073` at a call or throw that can break the promise, with a note
-at the declaration or definition. Inference leaves authored signatures
-unchanged.
+`throws` is independent of `pure` and `readonly`. A raise is observable
+even when every result of a pure call is unused. A declaration and its
+definition must agree on `throws`. On a
+[`template.decl`](../reference/dialects/template/ops/decl.md), the contract
+applies to every implementation of the family.
+
+The call takes its raise behavior from the callee. To let a raise escape
+through a chain of calls, put `throws` on each forwarding function, including
+private helpers. The function that catches and handles it needs no modifier.
+Verification reports `STRUCTURE/073` at an unhandled call or throw, with a
+note at the enclosing function or template declaration. Returning an ordinary
+`error`, suspending, and failing terminally are independent of this contract.
 
 ## Invoke an authored Low fragment
 
@@ -499,7 +503,7 @@ and let its caller decide how to handle it. Here a row check adds to any
 earlier failure and returns both the code and the combined error.
 
 ```loom
-func.def public nothrow @check_rows(%rows: i32, %prior: error) -> (i32, error) {
+func.def public @check_rows(%rows: i32, %prior: error) -> (i32, error) {
   %zero = scalar.constant 0 : i32
   %valid = scalar.cmpi sgt, %rows, %zero : i32
   %current = scf.if %valid -> (error) {
@@ -520,30 +524,33 @@ gives code 3. An earlier failure keeps its code.
 [`error.join`](../reference/dialects/error/ops/join.md) preserves operand
 order and treats an empty error as the identity.
 [`error.code`](../reference/dialects/error/ops/code.md) leaves the error
-available for other uses. None of these operations raises.
+available for other uses. To check for success without reading the code,
+[`error.compare.none`](../reference/dialects/error/ops/compare-none.md)
+returns an `i1` that is true for an empty error. None of these operations raises.
 
-Save the example as `rows.loom` and inspect its executable representation.
+Save the example as `rows.loom` and inspect its code-only representation.
 
 ```sh
 loom-opt rows.loom --pass=lower-error-codes
 ```
 
-The current target pipelines represent an error as its primary `i32` code.
-Both results in this example become the same integer. Literal messages,
-source locations, and secondary diagnostics are absent from that representation.
+Code-only targets represent an error by its primary `i32` code. Both
+results here become the same integer. The VM can preserve literal messages,
+source locations, and secondary diagnostics. In that representation, the
+first result is an integer and the second is an owning error.
 
 ## Handle a deliberate raise
 
 [`scf.try`](../reference/dialects/scf/ops/try.md) protects a body with a
-catch, a finally, or both. The following source can be verified and saved as
-`.loombc`. It needs a live handler, which current executable targets reject.
+catch, a finally, or both. This example calls a native module, handles
+a rejected request, and runs a cleanup on either outcome.
 
 ```loom
-func.decl import("request") @prepare(%id: i64)
+func.decl import("request") throws @prepare(%id: i64)
 
-func.decl import("trace") nothrow @end_prepare(%id: i64)
+func.decl import("trace") @end_prepare(%id: i64)
 
-func.def nothrow @handle(%id: i64) -> (error) {
+func.def public @handle(%id: i64) -> (error) {
   %problem = scf.try -> (error) {
     func.call @prepare(%id) : (i64)
     %ok = error.none : error
@@ -559,7 +566,7 @@ func.def nothrow @handle(%id: i64) -> (error) {
 
 Normal completion of the body or catch yields the same result types. A
 deliberate raise enters the catch with one nonempty `error`. To propagate it
-to the caller, remove `nothrow` from `@handle` and replace the catch's yield
+to the caller, add `throws` to `@handle` and replace the catch's yield
 with [`scf.throw %cause : error`](../reference/dialects/scf/ops/throw.md).
 
 The finally clause takes no arguments and cannot return from the function.
@@ -571,8 +578,134 @@ result is no longer available for release in finally.
 
 `loom-opt --pass=simplify-errors` removes unreachable or forwarding catches
 and sequences cleanup after a body when no raise or early return can bypass
-it. Code-only lowering includes this simplification and reports `LOWERING/076`
-at any remaining scope or throw.
+it. The VM compiler lowers the remaining scopes and calls together.
+
+### Inspect the explicit control flow
+
+Save `@handle` and its imports as `handle.loom`. The following command
+shows which calls can raise and where each path goes.
+
+```sh
+loom-opt handle.loom --pass=expand-raises --pass=cfg-simplify
+```
+
+The pass appends `error {role = raised}` to `@prepare` and its call.
+`@end_prepare` still has no results. Both paths go through that cleanup.
+`@handle` returns the problem as ordinary data. Callers can use its result
+without entering an error handler.
+
+Expansion replaces `throws` on an import or public definition with a
+final raised field, even if optimization removes the last possible raise.
+If every return supplies `error.none` there, visible callers can use the
+other fields without a check. A private helper needs the field only if
+a raise can escape its body. Ordinary functions keep their signatures.
+
+An explicit signature can mark one error result in **any position**. It
+cannot also declare `throws`. The call must mark the same position.
+Execution continues after the call. An empty cause
+makes the other results available. A nonempty cause means the caller can
+handle the raise or forward it.
+
+In this example, `%data` holds at least four `i32` elements when `%valid`
+is true. The view's type uses the length returned by the same call.
+
+```loom
+func.def @window(%valid: i1, %data: buffer) -> (%n: index, error {role = raised}, view<[%n]xi32>) {
+  cfg.cond_br %valid, ^found, ^missing
+^found:
+  %size = index.constant 4 : index
+  %base = index.constant 0 : offset
+  %items = buffer.view %data[%base] : buffer -> view<[%size]xi32>
+  %ok = error.none : error
+  func.return %size, %ok, %items : index, error, view<[%size]xi32>
+^missing:
+  %cause = error.constant<not_found> : error
+  %unused_n, %unused_items = error.poison %cause : error -> (index, view<[%unused_n]xi32>)
+  func.return %unused_n, %cause, %unused_items : index, error, view<[%unused_n]xi32>
+}
+
+func.def @first(%valid: i1, %data: buffer) -> (i32, error) {
+  %n, %cause, %items = func.call @window(%valid, %data) : (i1, buffer) -> (index, error {role = raised}, view<[%n]xi32>)
+  %ok = error.compare.none %cause : error
+  cfg.cond_br %ok, ^read, ^report
+^read:
+  %value = view.load %items[0] : view<[%n]xi32> -> i32
+  func.return %value, %cause : i32, error
+^report:
+  %c0 = scalar.constant 0 : i32
+  func.return %c0, %cause : i32, error
+}
+```
+
+Every return supplies the full signature.
+[`error.poison`](../reference/dialects/error/ops/poison.md) supplies
+unavailable fields for a proven nonempty cause. They contribute no values
+when the optimizer computes the range of successful lengths. Moving the
+load above the branch fails verification. A helper can forward the fields
+with the same cause through block arguments or a marked return without
+testing the cause first.
+
+An early `func.return` and a normal `scf.yield` can share one finally
+even when they supply different values. For example, the function can
+return zero early and the body can yield a width of 8 or 16. Cleanup
+runs once on either path. An access at `width - 1` after the try keeps
+its positive width bound. A reachable catch that yields zero makes that
+same access invalid.
+
+The compiler expands raises before converting the remaining structured
+control flow to CFG. When a shared cleanup carries different integers on the
+two paths, `index.assume` and `scalar.assume` preserve their proven
+bounds at the corresponding destinations. A frame supplied by the
+caller can stay live through cleanup without an extra owner. For example,
+a loop can return that frame when ready or try again after cleanup. If
+cleanup raises, an owned frame already selected for return or yield is
+released before the outer catch runs. If another raise was pending,
+cleanup joins the two causes without reading unavailable results.
+
+A view created on one path can survive cleanup even when the other path
+returns early. The VM compiler separates the view into storage and
+coordinates before expanding the exits. In a custom pipeline, run
+`specialize-target-callgraph,project-loop-boundary-representations` before
+`expand-raises` for these views. Expansion reports `LOWERING/077` if the
+target cannot represent a local aggregate needed on only one path. If
+a throw might receive an empty error, expansion inserts
+[`error.require`](../reference/dialects/error/ops/require.md). An empty
+cause there terminates execution, even if a catch would discard it.
+
+### Execute on the VM
+
+Compile the original `handle.loom` directly. The same lowering applies to
+Loom bytecode and the runtime JIT.
+
+```sh
+loom-compile handle.loom --target=vm:core --output=handle.vm
+```
+
+Link the image with native modules exporting `request.prepare` and
+`trace.end_prepare`. Each imported signature must match the native export,
+including the position and role of the raised field. The VM stores an error
+as an immutable `vm.error` reference. A null reference is `error.none`.
+A native implementation returns OK and supplies the owning error through
+the marked result to raise. A failing C status terminates the invocation
+and bypasses guest handlers, even if its code matches a handled error.
+
+A host passes ordinary output slots and a separate `out_raise` receiver to
+`iree_vm_invoke`. Successful completion transfers the ordinary outputs.
+An uncaught raise transfers only the cause, leaving the ordinary slots
+untouched. The host can inspect and release the owner after the program
+is gone. In this example `@handle` catches the error, so it returns the
+cause as ordinary data and `out_raise` stays empty.
+
+A function that can suspend declares `abi(vm_function, {may_yield = true})`.
+This permission applies to the native import and each caller that can
+suspend. It is independent of `throws`. Borrowed spans require a
+synchronous interface. A host uses invocation start and resume for
+yielding entries. Suspension publishes neither outputs nor a cause.
+Each resume supplies fresh output storage.
+
+On code-only targets such as x86, a locally handled raise can execute
+after expansion when no marked field, inactive result, or dynamic check
+remains. These targets report `LOWERING/076` when one survives.
 
 ## Counted loops carry state explicitly
 

@@ -32,12 +32,30 @@ point after all required programs are installed. The group joins before the
 next instruction. Within an invocation, each tile retains its program until
 a run replaces it. Every invocation installs its first program on each tile.
 
+Between program.run and its FIFOs, program.address specifies an eight-byte
+slot in the core's reserved SRAM. After any DMA task writer finishes, each
+run initializes the slot with the original binding address, low word first.
+No bytes of the binding are read or written.
+
+column.begin through column.end declares independent column sequences. Within
+the region, each controller finishes its own transfers and workers in order.
+A column may start its next group while another column is still running.
+Accesses ordered only by the region's closing join must be independent across
+columns. Shared circuits and cascades still synchronize their endpoints.
+
 fifo.load and fifo.store extend the immediately preceding run. Each connects
 its own shim engine to a ring on the worker's tile. Both endpoints execute
 concurrently with the core. A record is length bytes. The binding address
 restarts every period records and the local address every capacity records.
 The core and DMA exchange credits on free_lock and free_lock + 1. The group
 joins all cores and both ends of every stream before reusing the placement.
+
+fifo.load.chain and fifo.store.chain give the record's local start, number
+of pieces (at least two) and ring parameters. That many fifo.piece commands follow
+in byte order. Each names a binding, origin, length and word traversal. Its
+origin advances by binding_stride bytes and restarts after period records.
+Each piece occupies one shim descriptor. The core DMA takes and returns
+one credit for their concatenation.
 
 fifo.load.indexed and fifo.store.indexed add one unsigned byte displacement
 to the relocated binding address before enabling the shim. Its source is
@@ -54,6 +72,20 @@ consume or produce their sum. value_extent bounds the displacement plus
 the actual byte extent of every segment, relative to binding_offset. All
 fields remain immutable through the run.
 
+fifo.load.list and fifo.store.list select up to records / period segments
+from one compute tile. value_count bounds the outer loop in units of
+value_step. An absent bound selects all segments. value_width is zero for
+a fixed origin, four or eight for an unsigned byte displacement.
+value_limit and value_limit_stride can supply a second bound in units of
+value_unit per record. Empty selections transfer no records. value_program
+executes on the selector tile before the group and emits an ordered task
+list to the private column range at via_offset. It receives a 64-byte
+argument record above all resident data. Only the selected tasks use the
+shim ring. The group joins their completion before releasing either range.
+A pitched list uses window_count rows at window_stride bytes. The selected
+length of each row is an exact multiple of window_group FIFO records.
+The writer derives both the total length and the row wrap in the same task.
+
 fifo.replay.indexed and fifo.drain.indexed use one selected segment in
 column SRAM at via_offset. The shim transfers the segment once. An
 optional words_offset shortens it to a positive number of whole
@@ -62,7 +94,13 @@ has records = period and writes only the selected prefix after the
 worker finishes. The displacement and length remain borrowed through
 the last transfer.
 
-With a selected word count, window_count and window_stride split the
+Each selected segment can retain the record's word dimensions and the
+binding stride between records. The dimensions are set once on each shim
+descriptor. Changing the displacement or shortening the segment selects
+whole records in that layout. value_extent includes the gaps up to the
+last addressed word. This traversal must fit one descriptor execution.
+
+With a directly loaded word count, window_count and window_stride split the
 segment into equal contiguous prefixes at a fixed byte pitch. Both the
 period and the live word count cover all rows. Each row contains whole
 records. The count of rows divides 4096 and the word count is a positive
@@ -154,7 +192,7 @@ _SELECTED_ROWS = ("window_count", "window_stride")
 # are meaningful. Use an unaligned value for absence so printing a
 # counted transfer preserves both fields.
 _DEFAULTS = {
-    **dict.fromkeys(("storage_bytes", *_TRAVERSAL), 0),
+    **dict.fromkeys(("storage_bytes", "window_group", *_TRAVERSAL), 0),
     **dict.fromkeys(_WORD_COUNT, 2**32 - 1),
 }
 
@@ -175,7 +213,7 @@ def _operation(
                 unsigned_max=2**32 - 1,
                 flags=(ImmediateFlag.SYMBOLIC,),
             )
-            if field == "entry"
+            if field in ("entry", "value_program")
             else Immediate(
                 field,
                 ImmediateKind.UNSIGNED,
@@ -216,6 +254,7 @@ _SEGMENTS = (
     "value_stride",
     *_WORD_COUNT,
     *_SELECTED_ROWS,
+    *_WORD_DIMENSIONS,
 )
 _SELECTED = (
     *_DISPLACEMENT,
@@ -223,6 +262,24 @@ _SELECTED = (
     "via_offset",
     "words_offset",
     *_SELECTED_ROWS,
+    *_WORD_DIMENSIONS,
+)
+_LIST = (
+    *_DISPLACEMENT,
+    "value_extent",
+    "value_stride",
+    "value_width",
+    "value_count",
+    "value_step",
+    "value_program",
+    "via_offset",
+    "value_unit",
+    "value_limit",
+    "value_limit_stride",
+    "window_count",
+    "window_group",
+    "window_stride",
+    *_WORD_DIMENSIONS,
 )
 
 AIE4_ARRAY_DESCRIPTOR_SET = DescriptorSet(
@@ -270,6 +327,8 @@ AIE4_ARRAY_DESCRIPTOR_SET = DescriptorSet(
         _operation("fifo.store.indexed", _RECORD, _INDEXED),
         _operation("fifo.load.segments", _RECORD, _SEGMENTS),
         _operation("fifo.store.segments", _RECORD, _SEGMENTS),
+        _operation("fifo.load.list", _RECORD, _LIST),
+        _operation("fifo.store.list", _RECORD, _LIST),
         _operation(
             "fifo.link",
             ("source", "sink", "length"),
@@ -288,6 +347,16 @@ AIE4_ARRAY_DESCRIPTOR_SET = DescriptorSet(
         _operation("fifo.preload", _RECORD, _VIA_COLUMN),
         _operation("fifo.replay.indexed", _RECORD, _SELECTED),
         _operation("fifo.drain.indexed", _RECORD, _SELECTED),
+        _operation("column.begin", ()),
+        _operation("column.end", ()),
+        _operation("program.address", ("binding", "tile_offset")),
+        _operation("fifo.load.chain", ("tile_offset", "pieces"), ("records", *_SLOTS)),
+        _operation("fifo.store.chain", ("tile_offset", "pieces"), ("records", *_SLOTS)),
+        _operation(
+            "fifo.piece",
+            ("binding", "binding_offset", "length"),
+            ("period", "binding_stride", *_WORD_DIMENSIONS),
+        ),
     ),
     requires_explicit_asm_surface=True,
 )

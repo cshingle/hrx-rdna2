@@ -75,6 +75,8 @@ typedef struct loom_low_allocation_interval_assignment_state_t {
   loom_consumption_region_query_t nested_consumption_query;
   // Assignment-index window still live at the current interval start.
   loom_low_allocation_active_set_t active;
+  // Incoming relations ordered by publication for multiway branch joins.
+  loom_low_allocation_branch_sources_t branch_sources;
   // Representative register assignment indexed by exact-storage origin.
   // NULL when every value has independent storage.
   uint32_t* assignment_indices_by_storage_origin;
@@ -325,11 +327,29 @@ loom_low_allocation_interval_assignment_failure_candidate(
   return candidate;
 }
 
+// Structural traffic retains its requirement in the value domain. Lowered
+// target packets keep it in the repair owner's bitmap across frame builds.
+static bool loom_low_allocation_is_spill_traffic(
+    const loom_low_allocation_interval_assignment_context_t* context,
+    loom_value_id_t value_id, loom_low_register_requirement_t requirement) {
+  return requirement == LOOM_LOW_REGISTER_REQUIREMENT_MATERIALIZED_TRAFFIC ||
+         (value_id < context->required_register_values.bit_count &&
+          iree_bitmap_test(context->required_register_values, value_id));
+}
+
 static void loom_low_allocation_interval_assignment_failure_set_conflict(
-    loom_low_allocation_failure_t* failure, uint32_t assignment_index,
-    const loom_low_allocation_assignment_t* assignment) {
+    const loom_low_allocation_interval_assignment_context_t* context,
+    uint32_t assignment_index,
+    const loom_low_allocation_assignment_t* assignment,
+    loom_low_allocation_failure_t* failure) {
   failure->conflict_assignment_index = assignment_index;
   failure->conflict_value_id = assignment->value_id;
+  const loom_value_ordinal_t ordinal = loom_local_value_domain_ordinal(
+      context->value_domain, assignment->value_id);
+  failure->blocked_by_spill_traffic = loom_low_allocation_is_spill_traffic(
+      context, assignment->value_id,
+      loom_low_register_requirements_get(context->register_requirements,
+                                         ordinal));
   failure->conflict_start_point = assignment->start_point;
   failure->conflict_end_point = assignment->end_point;
   failure->conflict_location_kind = assignment->location_kind;
@@ -506,19 +526,20 @@ static iree_status_t loom_low_allocation_interval_assignment_record_failure(
         continue;
       }
       saw_active_conflict = true;
-      if (failure.conflict_value_id == LOOM_VALUE_ID_INVALID) {
-        loom_low_allocation_interval_assignment_failure_set_conflict(
-            &failure, assignment_index, assignment);
-      }
       bool can_spill = false;
       IREE_RETURN_IF_ERROR(loom_low_allocation_spill_search_assignment_capacity(
           &search_context, assignment, &can_spill, NULL));
-      if (!can_spill || (!interval_requires_register &&
-                         assignment->end_point <= interval_end)) {
+      const bool blocks_assignment =
+          !can_spill || (!interval_requires_register &&
+                         assignment->end_point <= interval_end);
+      if (blocks_assignment ||
+          failure.conflict_value_id == LOOM_VALUE_ID_INVALID) {
+        loom_low_allocation_interval_assignment_failure_set_conflict(
+            state->context, assignment_index, assignment, &failure);
+      }
+      if (blocks_assignment) {
         failure.blocking_kind =
             LOOM_LOW_ALLOCATION_FAILURE_BLOCKING_ACTIVE_ASSIGNMENT;
-        loom_low_allocation_interval_assignment_failure_set_conflict(
-            &failure, assignment_index, assignment);
         state->context->target_constraints->failure = failure;
         return iree_ok_status();
       }
@@ -637,24 +658,22 @@ static iree_status_t loom_low_allocation_interval_assignment_record_spill(
       };
   const loom_low_allocation_spill_analysis_t* analysis =
       state->context->spill_analysis;
-  const uint64_t cost = loom_low_allocation_spill_plan_traffic_cost(
-      traffic, analysis->rematerialization_flags[value_ordinal]);
-  if (cost != 0) {
-    state->result.spill_traffic_bytes =
-        iree_math_saturating_add_u64(state->result.spill_traffic_bytes, cost);
-  } else if (traffic->reload_count > 1) {
-    // A stable, closed producer can be rebuilt at each whole-value reload.
-    // Subtract the single store width for the definition those writes replace.
+  const loom_low_allocation_spill_cost_t cost =
+      loom_low_allocation_spill_plan_cost(
+          traffic, analysis->rematerialization_flags[value_ordinal]);
+  if (cost.memory_bytes != 0) {
+    state->result.spill_traffic_bytes = iree_math_saturating_add_u64(
+        state->result.spill_traffic_bytes, cost.memory_bytes);
+  } else if (cost.reconstruction_bytes != 0) {
     state->result.spill_reconstruction_bytes = iree_math_saturating_add_u64(
-        state->result.spill_reconstruction_bytes,
-        traffic->reload_bytes - traffic->store_bytes);
+        state->result.spill_reconstruction_bytes, cost.reconstruction_bytes);
   }
   if (analysis->exhausted_prefix.unit_count &&
       loom_low_allocation_storage_reg_classes_share(
           state->context->target->descriptor_set,
           assignment->descriptor_reg_class_id,
           analysis->exhausted_prefix.descriptor_reg_class_id)) {
-    if (cost != 0) {
+    if (cost.memory_bytes != 0) {
       state->result.prefix_memory_spill_units = iree_max(
           state->result.prefix_memory_spill_units, assignment->unit_count);
     }
@@ -1407,10 +1426,8 @@ static uint32_t loom_low_allocation_interval_assignment_publish_assignment(
   const uint32_t assignment_index = (uint32_t)state->result.assignment_count;
   state->result.assignments[state->result.assignment_count++] = *assignment;
   if (spill_requirement != LOOM_LOW_REGISTER_REQUIREMENT_NONE ||
-      (assignment->value_id <
-           state->context->required_register_values.bit_count &&
-       iree_bitmap_test(state->context->required_register_values,
-                        assignment->value_id))) {
+      loom_low_allocation_is_spill_traffic(state->context, assignment->value_id,
+                                           spill_requirement)) {
     state->result.assignments[assignment_index].flags |=
         LOOM_LOW_ALLOCATION_ASSIGNMENT_FLAG_REQUIRES_REGISTER;
   }
@@ -1418,6 +1435,29 @@ static uint32_t loom_low_allocation_interval_assignment_publish_assignment(
       state->result.assignment_count;
   state->result.assignment_indices_by_value_ordinal[value_ordinal] =
       assignment_index;
+  if (state->branch_sources.relation_indices != NULL) {
+    const loom_low_placement_table_t* placement = state->context->placement;
+    const loom_low_placement_relation_range_t sources =
+        placement->ranges_by_source_ordinal[value_ordinal];
+    for (uint32_t i = 0; i < sources.count; ++i) {
+      const uint32_t relation_index =
+          placement->relation_indices_by_source_ordinal[sources.start + i];
+      const loom_low_placement_relation_t* relation =
+          &placement->relations[relation_index];
+      if (relation->cause != LOOM_LOW_PLACEMENT_CAUSE_LOW_BRANCH) {
+        continue;
+      }
+      const loom_low_placement_relation_range_t incoming =
+          placement->ranges_by_result_ordinal[relation->result_ordinal];
+      if (incoming.count <= 2) {
+        continue;
+      }
+      const uint32_t position =
+          state->branch_sources.counts_by_result[relation->result_ordinal]++;
+      state->branch_sources.relation_indices[incoming.start + position] =
+          relation_index;
+    }
+  }
   if (state->assignment_indices_by_storage_origin != NULL &&
       loom_low_allocation_assignment_is_register_like(assignment)) {
     const loom_value_ordinal_t origin =
@@ -1728,8 +1768,22 @@ loom_low_allocation_interval_assignment_initialize_result_storage(
          ++i) {
       state->result.assignment_indices_by_value_ordinal[i] = UINT32_MAX;
     }
-    if (state->context->placement->tied_storage_origins_by_value_ordinal !=
-        NULL) {
+    const loom_low_placement_table_t* placement = state->context->placement;
+    if (iree_any_bit_set(placement->storage.flags,
+                         LOOM_LOW_PLACEMENT_STORAGE_FLAG_MULTIWAY_JOIN)) {
+      IREE_RETURN_IF_ERROR(iree_arena_allocate_array(
+          state->scratch_arena, placement->value_count,
+          sizeof(*state->branch_sources.counts_by_result),
+          (void**)&state->branch_sources.counts_by_result));
+      memset(state->branch_sources.counts_by_result, 0,
+             placement->value_count *
+                 sizeof(*state->branch_sources.counts_by_result));
+      IREE_RETURN_IF_ERROR(iree_arena_allocate_array(
+          state->scratch_arena, placement->relation_count,
+          sizeof(*state->branch_sources.relation_indices),
+          (void**)&state->branch_sources.relation_indices));
+    }
+    if (placement->tied_storage_origins_by_value_ordinal != NULL) {
       IREE_RETURN_IF_ERROR(iree_arena_allocate_array(
           state->scratch_arena, state->context->liveness->value_count,
           sizeof(*state->assignment_indices_by_storage_origin),
@@ -1918,6 +1972,9 @@ static iree_status_t loom_low_allocation_interval_assignment_assign(
         .concat_affinity = context->interval_plan->concat_affinity,
         .target_constraints = context->target_constraints,
         .assignment_map = &state->result.assignment_map,
+        .branch_sources = state->branch_sources.relation_indices != NULL
+                              ? &state->branch_sources
+                              : NULL,
         .search_context = &search_context,
         .append_assignment =
             loom_low_allocation_interval_assignment_append_assignment_callback,
@@ -1992,12 +2049,8 @@ static iree_status_t loom_low_allocation_interval_assignment_assign(
     const loom_low_register_requirement_t spill_requirement =
         loom_low_register_requirements_get(context->register_requirements,
                                            value_ordinal);
-    const bool is_spill_traffic =
-        spill_requirement ==
-            LOOM_LOW_REGISTER_REQUIREMENT_MATERIALIZED_TRAFFIC ||
-        (interval->value_id < context->required_register_values.bit_count &&
-         iree_bitmap_test(context->required_register_values,
-                          interval->value_id));
+    const bool is_spill_traffic = loom_low_allocation_is_spill_traffic(
+        context, interval->value_id, spill_requirement);
     // A provisional spill shortens the value to its defining write and store.
     // Rebuilding the frame establishes physical leases for that write and
     // each reload; a producer lease does not require a lifetime-wide register.

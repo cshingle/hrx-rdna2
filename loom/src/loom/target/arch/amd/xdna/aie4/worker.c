@@ -16,8 +16,8 @@
 #include "loom/ops/low/ops.h"
 #include "loom/target/arch/amd/xdna/aie/branch.h"
 #include "loom/target/arch/amd/xdna/aie/bundle.h"
+#include "loom/target/arch/amd/xdna/aie/control_issue.h"
 #include "loom/target/arch/amd/xdna/aie/instruction.h"
-#include "loom/target/arch/amd/xdna/aie/loop_issue.h"
 #include "loom/target/arch/amd/xdna/aie/program_capacity.h"
 #include "loom/target/arch/amd/xdna/aie/spill.h"
 #include "loom/target/arch/amd/xdna/aie4/call_abi.h"
@@ -46,7 +46,9 @@ typedef struct loom_aie4_form_t {
   // Issue slot occupied in a bundle.
   uint8_t slot;
   // Architectural delay positions following a control transfer.
-  uint8_t delay_slots;
+  uint8_t delay_slots : 6;
+  // Physical cascade port needed for this transfer.
+  uint8_t cascade : 2;
   // Operand positions whose atomic register units are externally clobbered.
   uint8_t write_mask;
   // Per-operand projections from Low allocation ordinals to physical IDs.
@@ -157,7 +159,7 @@ typedef struct loom_aie4_block_t {
   uint32_t first_cycle;
   // Positive on comparison headers replaced by LS, LE and LC setup.
   uint32_t trip_count;
-  // Final idle cycles expressed by widening the padding at LE.
+  // Trailing idle cycles encoded in the padding before a jump target or at LE.
   uint8_t drain_cycles;
   // Bytes added to idle packets in the body before a useful LE packet.
   uint8_t idle_padding;
@@ -214,6 +216,8 @@ typedef struct loom_aie4_function_t {
   uint32_t resident_capacity;
   // The worker entry ends in DONE. Internal helpers return through LR.
   bool entry;
+  // Physical cascade ports used by emitted instructions in this function.
+  uint8_t cascade;
 } loom_aie4_function_t;
 
 typedef struct loom_aie4_function_report_t {
@@ -325,6 +329,8 @@ typedef struct loom_aie4_core_program_t {
   uint32_t count;
   // First cycle at which all results and delay slots have completed.
   uint32_t end;
+  // First packet that can be delayed as part of an ordered suffix.
+  uint32_t first_movable_cycle;
   // Bytes from occupied slots and loop control above one NOP per cycle.
   uint32_t extra_bytes;
 } loom_aie4_core_program_t;
@@ -382,6 +388,8 @@ static iree_status_t loom_aie4_issue(loom_aie4_core_program_t* program,
   }
   IREE_RETURN_IF_ERROR(
       loom_low_physical_issue_commit(&program->issue, &instruction, 1, cycle));
+  loom_aie_update_branch_tail(&program->issue, cycle,
+                              &program->first_movable_cycle);
   if (program->writes && form->write_mask) {
     loom_aie4_call_record_writes(program->frame->target.descriptor_set,
                                  form->write_mask, registers, program->writes);
@@ -457,6 +465,9 @@ static iree_status_t loom_aie4_issue_packet(
                                       .symbol = loom_attr_as_symbol(address),
                                       .cycle = *cycle};
       program->data_sites = site;
+      // Data relocations retain absolute issue cycles through final linking.
+      program->first_movable_cycle =
+          iree_max(program->first_movable_cycle, *cycle + 1);
       return iree_ok_status();
     }
   }
@@ -537,6 +548,7 @@ static uint32_t loom_aie4_move_descriptor(uint16_t reg_class) {
     case AIE4_CORE_REG_CLASS_ID_AIE4_RACQ:
     case AIE4_CORE_REG_CLASS_ID_AIE4_RREL:
     case AIE4_CORE_REG_CLASS_ID_AIE4_RSEL:
+    case AIE4_CORE_REG_CLASS_ID_AIE4_RLAST:
     case AIE4_CORE_REG_CLASS_ID_AIE4_RINSERT:
     case AIE4_CORE_REG_CLASS_ID_AIE4_RDIV:
       return AIE4_CORE_DESCRIPTOR_REF_CORE_COPY_R;
@@ -651,6 +663,8 @@ static const loom_aie_branch_forms_t kBranches = {
     .direct = AIE4_CORE_DESCRIPTOR_REF_CORE_JUMP,
     .zero = AIE4_CORE_DESCRIPTOR_REF_CORE_JZ,
     .nonzero = AIE4_CORE_DESCRIPTOR_REF_CORE_JNZ,
+    .eqz = AIE4_CORE_DESCRIPTOR_REF_CORE_CMP_EQZ,
+    .nez = AIE4_CORE_DESCRIPTOR_REF_CORE_CMP_NEZ,
 };
 
 // Early returns jump to the common epilogue after the scheduled body; the
@@ -669,10 +683,11 @@ static const loom_op_t* loom_aie4_select_edges(
     if (loom_low_return_isa(op)) {
       if (b + 1 != schedule->block_count) {
         branches->values[branches->count++] = (loom_aie_branch_t){
-            kBranches.direct, (uint32_t)schedule->block_count};
+            kBranches.direct, (uint16_t)schedule->block_count};
       }
     } else if (loom_low_br_isa(op) || loom_low_cond_br_isa(op)) {
-      *branches = loom_aie_select_branches(kBranches, schedule, &terminator);
+      *branches = loom_aie_select_branches(kBranches, schedule, &terminator,
+                                           b ? &blocks[b - 1].branches : NULL);
     } else {
       return op;
     }
@@ -694,23 +709,50 @@ static iree_status_t loom_aie4_end_block(loom_aie4_core_program_t* program,
   for (uint8_t i = 0; i < layout->branches.count; ++i) {
     const uint32_t ordinal = layout->branches.values[i].descriptor_ordinal;
     const uint32_t window = 1u + kForms[ordinal].delay_slots;
-    uint32_t cycle = iree_max(first + window, program->end) - window;
+    const uint32_t retire = program->end;
+    const uint32_t issued = program->count;
+    uint32_t cycle = iree_max(first + window, retire) - window;
     IREE_RETURN_IF_ERROR(
         loom_aie4_issue(program, ordinal, &predicate, 0, &cycle));
+    if (cycle == issued) {
+      const loom_low_physical_instruction_t jump = {
+          .descriptor_ordinal = ordinal, .physical_registers = &predicate};
+      const uint32_t earlier = loom_aie_branch_tail_cycle(
+          &program->issue, &jump, iree_max(first, program->first_movable_cycle),
+          retire, window, cycle);
+      if (earlier < cycle) {
+        const loom_aie4_cycle_t transfer = program->cycles[cycle];
+        memmove(&program->cycles[earlier + 1], &program->cycles[earlier],
+                (cycle - earlier) * sizeof(*program->cycles));
+        program->cycles[earlier] = transfer;
+        cycle = earlier;
+        program->end = cycle + window;
+      }
+    }
     layout->jump_cycles[i] = cycle;
     first = program->end;
   }
   return iree_ok_status();
 }
 
-// A jump destination is a 32-byte fetch boundary. Fallthrough-only
-// successors can start at the very next packet.
+// A jump destination starts a fetch group. Replace trailing idle cycles with
+// wide idle packets, adding cycles only if the predecessor has too few.
 static void loom_aie4_begin_block(loom_aie4_core_program_t* program,
-                                  loom_aie4_block_t* layout) {
+                                  loom_aie4_block_t* previous, uint32_t first) {
+  loom_aie4_block_t* layout = previous + 1;
   uint32_t address = loom_aie4_position(program);
-  if (layout->aligned) {
-    const uint32_t padding = (0u - address) & (LOOM_AIE4_FETCH_BYTES - 1);
-    program->end += padding / sizeof(kNop);
+  const uint32_t padding = (0u - address) & (LOOM_AIE4_FETCH_BYTES - 1);
+  if (layout->aligned && padding) {
+    // |first| also excludes a closed call window. The generated idle forms
+    // cover any remaining gap in at most two packets.
+    const uint32_t idle = program->end - iree_max(first, program->count);
+    const uint32_t width = padding + (idle ? sizeof(kNop) : 0);
+    const uint8_t packets =
+        kIdlePackets[width / sizeof(kNop)].length == width ? 1 : 2;
+    const uint32_t added = packets - iree_min(idle, (uint32_t)packets);
+    previous->drain_cycles = packets;
+    program->end += added;
+    program->extra_bytes += padding - added * sizeof(kNop);
     address += padding;
   }
   layout->address = address;
@@ -1006,7 +1048,7 @@ static iree_status_t loom_aie4_layout_function(
   uint32_t minimum_loop_end =
       blocks[0].aligned ? LOOM_AIE4_JUMP_TO_LOOP_END_BYTES : 0;
   const uint32_t packets = loom_low_packet_count(&frame->schedule);
-  for (uint32_t i = 0; i < packets; ++i) {
+  for (uint32_t i = blocks[0].branches.folded_compare; i < packets; ++i) {
     if (loom_aie4_position(&program) > capacity) {
       break;
     }
@@ -1016,6 +1058,7 @@ static iree_status_t loom_aie4_layout_function(
     uint32_t cycle = iree_max(
         first, loom_low_physical_issue_source_ready_cycle(&program.issue, i));
     if (packet.descriptor) {
+      native->cascade |= kForms[packet.descriptor_ordinal].cascade;
       IREE_RETURN_IF_ERROR(loom_aie4_issue_packet(&program, &packet, &cycle));
       loom_low_physical_issue_commit_source(&program.issue, i, cycle);
       continue;
@@ -1109,10 +1152,19 @@ static iree_status_t loom_aie4_layout_function(
         }
       }
     }
+    // Edge selection has already admitted each block's terminator.
+    if (!iree_any_bit_set(packet.node->traits, LOOM_TRAIT_TERMINATOR)) {
+      return loom_aie4_bad_worker(request, op,
+                                  IREE_SV("a closed native AIE4 worker"));
+    }
+    const uint32_t b = packet.node->block_index;
+    const loom_aie_branches_t* branches = &blocks[b].branches;
     uint16_t predicate = 0;
-    if (loom_low_cond_br_isa(op)) {
+    if (branches->count &&
+        branches->values[0].descriptor_ordinal != kBranches.direct) {
       const loom_low_allocation_assignment_t* assignment =
-          loom_low_packet_operand_assignment(&frame->allocation, &packet, 0);
+          loom_low_allocation_assignment_for_value_ordinal(
+              &frame->allocation, branches->condition_value_ordinal, NULL);
       if (assignment->location_count != 1 ||
           loom_aie4_move_descriptor(assignment->descriptor_reg_class_id) !=
               AIE4_CORE_DESCRIPTOR_REF_CORE_COPY_R) {
@@ -1122,18 +1174,14 @@ static iree_status_t loom_aie4_layout_function(
       predicate = loom_low_descriptor_set_physical_register_candidate(
           set, assignment->descriptor_reg_class_id,
           (uint16_t)assignment->location_base);
-    } else if (!loom_low_br_isa(op) && !loom_low_return_isa(op)) {
-      return loom_aie4_bad_worker(request, op,
-                                  IREE_SV("a closed native AIE4 worker"));
     }
-    const uint32_t b = packet.node->block_index;
     program.end = iree_max(program.end, cycle);
     IREE_RETURN_IF_ERROR(
         loom_aie4_end_block(&program, &blocks[b], first, predicate));
     if (b && blocks[b - 1].trip_count) {
       loom_aie4_end_loop(&program, &blocks[b - 1], cycle, minimum_loop_end);
     }
-    loom_aie4_begin_block(&program, &blocks[b + 1]);
+    loom_aie4_begin_block(&program, &blocks[b], first);
     // A jump may enter a target from anywhere or fall through its delay
     // slots. Count the guaranteed instruction bytes from that boundary.
     if (blocks[b].branches.count || blocks[b + 1].aligned) {
@@ -1143,6 +1191,8 @@ static iree_status_t loom_aie4_layout_function(
     if (blocks[b + 1].trip_count) {
       i += frame->schedule.blocks[b + 1].scheduled_node_count;
       loom_aie4_begin_loop(&program, &blocks[b + 2], &loop);
+    } else {
+      i += blocks[b + 1].branches.folded_compare;
     }
     first = program.end;
   }
@@ -1579,8 +1629,10 @@ static iree_status_t loom_aie4_emit_linked_worker(
   uint8_t* data = NULL;
   IREE_RETURN_IF_ERROR(iree_arena_allocate(image_arena, length, (void**)&data));
   memset(data, 0, length);
+  uint8_t cascade = 0;
   for (uint16_t i = 0; i < count; ++i) {
     const loom_aie4_function_t* native = &link->functions[i];
+    cascade |= native->cascade;
     for (const loom_aie4_data_site_t* site = native->data_sites; site;
          site = site->next) {
       const uint32_t ordinal =
@@ -1596,7 +1648,8 @@ static iree_status_t loom_aie4_emit_linked_worker(
       .contents = iree_make_const_byte_span(data, length),
       .data = placements,
       .data_count = (uint32_t)definitions.count,
-      .resident_capacity = available};
+      .resident_capacity = available,
+      .cascade = cascade};
   return iree_ok_status();
 }
 
