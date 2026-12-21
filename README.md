@@ -6,6 +6,13 @@ A public product fork of [ROCm/hrx-system](https://github.com/ROCm/hrx-system)
 developing RDNA2 (GC 10) support. Developed and validated on an RX 6900 XT
 (gfx1030) with an RX 7900 XT (gfx1100) as the regression control.
 
+Scope: the work sits where llama.cpp runs - the HIP compatibility binding
+(`libhrx/src/binding/hip`), its device layer (`libamdf`), the shared runtime's
+AMD GPU driver, and their conformance tests. Loom - most of this repository by
+volume - is largely out of scope for this effort: llama.cpp's path never
+enters the compiler, the language, or the model-serving stack, and nothing in
+this fork's RDNA2 work changes them (one host-tools build flag aside).
+
 ### Goals
 1. Boot a production-shaped MoE inference server (llama.cpp style) end to
    end under the HRX HIP runtime on gfx1030.
