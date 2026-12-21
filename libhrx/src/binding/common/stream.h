@@ -103,6 +103,9 @@ typedef struct iree_hal_streaming_stream_t {
   iree_hal_streaming_queue_lease_t queue_lease;
   // Lazily selected cooperative queue class from the same bounded pool.
   iree_hal_streaming_queue_lease_t cooperative_queue_lease;
+  // Queue acquired outside the placement pool and owned until destruction,
+  // for streams bound directly to a device queue family. NULL otherwise.
+  hrx_queue_t owned_queue;
 
   // Event dependencies that establish safe cross-stream allocation reuse.
   iree_hal_streaming_memory_reuse_dependency_t* memory_reuse_dependencies;
@@ -151,6 +154,14 @@ void iree_hal_streaming_stream_set_capture_status(
 iree_status_t iree_hal_streaming_stream_create(
     iree_hal_streaming_context_t* context,
     const hrx_queue_params_t* queue_params,
+    iree_hal_streaming_stream_flags_t flags, int priority,
+    iree_allocator_t host_allocator, iree_hal_streaming_stream_t** out_stream);
+
+// Creates a stream bound to |queue| instead of a placed pool slot. The stream
+// owns |queue| through destruction and carries an empty placement lease.
+// Synchronization: none (creates new stream).
+iree_status_t iree_hal_streaming_stream_create_on_queue(
+    iree_hal_streaming_context_t* context, hrx_queue_t queue,
     iree_hal_streaming_stream_flags_t flags, int priority,
     iree_allocator_t host_allocator, iree_hal_streaming_stream_t** out_stream);
 

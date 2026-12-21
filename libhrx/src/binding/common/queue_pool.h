@@ -9,6 +9,7 @@
 
 #include "hrx_runtime.h"
 #include "iree/base/api.h"
+#include "iree/hal/queue.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -69,6 +70,13 @@ iree_status_t iree_hal_streaming_queue_pool_acquire(
 // The queue identity remains stable until the lease is released.
 hrx_queue_t iree_hal_streaming_queue_lease_queue(
     const iree_hal_streaming_queue_lease_t* lease);
+
+// A transfer-only queue family that |primary| can pair with for this buffer
+// pair, or NULL. NULL operands denote host pointers. Callers use this to bind
+// a queue or reject a transfer pairing before submitting work.
+const iree_hal_queue_family_t* iree_hal_streaming_find_transfer_queue_family(
+    iree_hal_queue_t* primary, iree_hal_buffer_t* source,
+    iree_hal_buffer_t* target);
 
 // Resolves a per-copy preference to a transfer-only queue paired with this
 // primary. A NULL operand denotes a host pointer. The selection borrows the

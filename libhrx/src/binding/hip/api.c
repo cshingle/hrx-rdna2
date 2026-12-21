@@ -10312,6 +10312,30 @@ HIPAPI hipError_t hipStreamCreateWithPriority(hipStream_t* stream,
   HIP_RETURN_ERROR(result);
 }
 
+// Creates a stream bound to a queue of the device's transfer queue family.
+// This is an HRX extension, not a standard HIP API function.
+HIPAPI hipError_t hipHRXStreamCreateTransfer(hipStream_t* stream,
+                                             unsigned int flags) {
+  HIP_API_BEGIN();
+  IREE_TRACE_ZONE_BEGIN(z0);
+  if (!stream || !iree_hip_stream_create_flags_are_valid(flags)) {
+    IREE_TRACE_ZONE_END(z0);
+    HIP_RETURN_ERROR(hipErrorInvalidValue);
+  }
+
+  iree_hal_streaming_context_t* context = NULL;
+  hipError_t init_result = iree_hip_ensure_context(&context);
+  if (init_result != hipSuccess) {
+    IREE_TRACE_ZONE_END(z0);
+    HIP_RETURN_ERROR(init_result);
+  }
+
+  hipError_t result = iree_status_to_hip_result(
+      iree_hip_transfer_stream_create(context, flags, stream));
+  IREE_TRACE_ZONE_END(z0);
+  HIP_RETURN_ERROR(result);
+}
+
 // Destroys a stream previously created with hipStreamCreate.
 //
 // Parameters:
