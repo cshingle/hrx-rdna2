@@ -512,10 +512,19 @@ static const iree_hal_queue_family_t* iree_hal_streaming_find_transfer_family(
   return NULL;
 }
 
+const iree_hal_queue_family_t* iree_hal_streaming_find_transfer_queue_family(
+    iree_hal_queue_t* primary, iree_hal_buffer_t* source,
+    iree_hal_buffer_t* target) {
+  return iree_hal_streaming_find_transfer_family(primary, source, target);
+}
+
 iree_status_t iree_hal_streaming_queue_lease_prefer_transfer(
     const iree_hal_streaming_queue_lease_t* lease, iree_hal_buffer_t* source,
     iree_hal_buffer_t* target, hrx_stream_queue_selection_t* out_selection) {
   *out_selection = hrx_stream_queue_follow();
+  if (!lease->pool) {
+    return iree_ok_status();
+  }
   iree_hal_streaming_queue_pool_t* pool = lease->pool;
   iree_hal_streaming_queue_pool_slot_t* slot =
       &pool->slots[lease->slot_ordinal];
@@ -570,6 +579,10 @@ iree_status_t iree_hal_streaming_queue_lease_prefer_transfer(
 bool iree_hal_streaming_queue_lease_try_isolate(
     const iree_hal_streaming_queue_lease_t* lease) {
   iree_hal_streaming_queue_pool_t* pool = lease->pool;
+  if (!pool) {
+    // A queue owned outside the pool has no slot to reserve.
+    return false;
+  }
   iree_hal_streaming_queue_pool_slot_t* slot =
       &pool->slots[lease->slot_ordinal];
   if (iree_atomic_load(&slot->isolation, iree_memory_order_relaxed) ==
@@ -624,6 +637,9 @@ void iree_hal_streaming_queue_lease_finish_isolation(
 
 bool iree_hal_streaming_queue_lease_is_isolated(
     const iree_hal_streaming_queue_lease_t* lease) {
+  if (!lease->pool) {
+    return false;
+  }
   return iree_atomic_load(&lease->pool->slots[lease->slot_ordinal].isolation,
                           iree_memory_order_relaxed) >=
          IREE_HAL_STREAMING_QUEUE_RESERVED;

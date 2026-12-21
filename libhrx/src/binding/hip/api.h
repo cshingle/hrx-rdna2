@@ -1785,6 +1785,12 @@ HIPAPI hipError_t hipHALDeinit(void);
 // Sets the event sink used by the embedded HRX runtime. Must be called before
 // hipInit or after hipHALDeinit; otherwise returns hipErrorSetOnActiveProcess.
 HIPAPI hipError_t hipHRXSetDeviceEventSink(hrx_device_event_sink_t sink);
+// Creates a stream bound to a queue of the device's transfer queue family.
+// Its copies execute on that engine and dispatching on it fails. Returns
+// hipErrorNotSupported when the device exposes no transfer queue family, so
+// callers fall back to an ordinary stream.
+HIPAPI hipError_t hipHRXStreamCreateTransfer(hipStream_t* stream,
+                                             unsigned int flags);
 HIPAPI hipError_t hipDriverGetVersion(int* driverVersion);
 HIPAPI hipError_t hipRuntimeGetVersion(int* runtimeVersion);
 HIPAPI hipError_t hipGetProcAddress(const char* symbol, void** pfn,

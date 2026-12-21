@@ -10,6 +10,9 @@
 
 #include "binding/hip/handle_registry.h"
 #include "common/context.h"
+#include "common/device.h"
+#include "common/hrx_bridge.h"
+#include "common/queue_pool.h"
 #include "common/stream.h"
 #include "iree/base/threading/call_once.h"
 
@@ -109,6 +112,51 @@ iree_status_t iree_hip_stream_create(
     status = iree_hal_streaming_stream_wait_coordination_points(
         stream, initial_wait_semaphores);
   }
+  if (iree_status_is_ok(status)) {
+    status = iree_hip_stream_publish(stream, out_handle);
+  }
+  if (!iree_status_is_ok(status) && stream) {
+    iree_hal_streaming_context_unregister_stream(context, stream);
+    iree_hal_streaming_stream_release(stream);
+  }
+  return status;
+}
+
+iree_status_t iree_hip_transfer_stream_create(
+    iree_hal_streaming_context_t* context, unsigned int flags,
+    hipStream_t* out_handle) {
+  IREE_ASSERT_ARGUMENT(context);
+  IREE_ASSERT_ARGUMENT(out_handle);
+
+  const iree_hal_queue_family_t* family =
+      iree_hal_streaming_find_transfer_queue_family(context->queue,
+                                                    /*source=*/NULL,
+                                                    /*target=*/NULL);
+  if (!family) {
+    return iree_make_status(IREE_STATUS_UNIMPLEMENTED,
+                            "device has no transfer queue family");
+  }
+
+  int hip_priority = 0;
+  const iree_hal_queue_priority_t queue_priority =
+      iree_hip_queue_family_select_priority(family, /*requested_priority=*/0,
+                                            &hip_priority);
+  const hrx_queue_params_t queue_params = {.priority = queue_priority};
+  hrx_queue_t queue = NULL;
+  IREE_RETURN_IF_ERROR(HRX_CALL(hrx_queue_acquire(
+      context->device_entry->hrx_device,
+      iree_hal_queue_family_ordinal(family), &queue_params, &queue)));
+
+  iree_hal_streaming_stream_flags_t stream_flags =
+      IREE_HAL_STREAMING_STREAM_FLAG_NONE;
+  if (flags & hipStreamNonBlocking) {
+    stream_flags |= IREE_HAL_STREAMING_STREAM_FLAG_NON_BLOCKING;
+  }
+
+  iree_hal_streaming_stream_t* stream = NULL;
+  iree_status_t status = iree_hal_streaming_stream_create_on_queue(
+      context, queue, stream_flags, hip_priority, context->host_allocator,
+      &stream);
   if (iree_status_is_ok(status)) {
     status = iree_hip_stream_publish(stream, out_handle);
   }

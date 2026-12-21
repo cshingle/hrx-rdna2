@@ -79,6 +79,16 @@ iree_status_t iree_hip_stream_create(
     const hrx_queue_params_t* queue_params, unsigned int flags, int priority,
     iree_hal_semaphore_list_t initial_wait_semaphores, hipStream_t* out_handle);
 
+// Creates a stream bound to a queue of the device's transfer-only queue
+// family. Its copies execute on that engine; dispatching on such a stream
+// fails because the queue has no dispatch role. Returns
+// IREE_STATUS_UNIMPLEMENTED when the device has no transfer family, so
+// callers can fall back to an ordinary stream. |out_handle| is unchanged
+// on failure.
+iree_status_t iree_hip_transfer_stream_create(
+    iree_hal_streaming_context_t* context, unsigned int flags,
+    hipStream_t* out_handle);
+
 // Publishes |stream| as an opaque HIP stream handle. On success the handle
 // assumes ownership of the caller's stream reference and |out_handle| receives
 // its public identity. On failure ownership remains with the caller and

@@ -637,6 +637,7 @@ HRX_0.1 {
     hipHALDeinit;
     hipHRXSetDeviceEventSink;
     hipHRXSetArrayLeaseObserverForTesting;
+    hipHRXStreamCreateTransfer;
   local:
     *;
 };

@@ -154,19 +154,12 @@ void iree_hal_streaming_stream_set_capture_status(
   }
 }
 
-iree_status_t iree_hal_streaming_stream_create(
-    iree_hal_streaming_context_t* context,
-    const hrx_queue_params_t* queue_params,
+// Common object initialization shared by both stream creation paths.
+static iree_status_t iree_hal_streaming_stream_initialize(
     iree_hal_streaming_stream_flags_t flags, int priority,
     iree_allocator_t host_allocator, iree_hal_streaming_stream_t** out_stream) {
-  IREE_ASSERT_ARGUMENT(context);
-  IREE_ASSERT_ARGUMENT(out_stream);
-  *out_stream = NULL;
-  IREE_TRACE_ZONE_BEGIN(z0);
-
   iree_hal_streaming_stream_t* stream = NULL;
-  IREE_RETURN_AND_END_ZONE_IF_ERROR(
-      z0,
+  IREE_RETURN_IF_ERROR(
       iree_allocator_malloc(host_allocator, sizeof(*stream), (void**)&stream));
   iree_atomic_ref_count_init(&stream->ref_count);
   stream->context = NULL;
@@ -181,6 +174,7 @@ iree_status_t iree_hal_streaming_stream_create(
   stream->hrx_stream = NULL;
   stream->queue_lease = IREE_HAL_STREAMING_QUEUE_LEASE_EMPTY;
   stream->cooperative_queue_lease = IREE_HAL_STREAMING_QUEUE_LEASE_EMPTY;
+  stream->owned_queue = NULL;
   stream->memory_reuse_dependencies = NULL;
   stream->memory_reuse_dependency_count = 0;
   stream->memory_reuse_dependency_capacity = 0;
@@ -198,19 +192,37 @@ iree_status_t iree_hal_streaming_stream_create(
 
   stream->host_allocator = host_allocator;
   iree_slim_mutex_initialize(&stream->mutex);
+  *out_stream = stream;
+  return iree_ok_status();
+}
+
+iree_status_t iree_hal_streaming_stream_create(
+    iree_hal_streaming_context_t* context,
+    const hrx_queue_params_t* queue_params,
+    iree_hal_streaming_stream_flags_t flags, int priority,
+    iree_allocator_t host_allocator, iree_hal_streaming_stream_t** out_stream) {
+  IREE_ASSERT_ARGUMENT(context);
+  IREE_ASSERT_ARGUMENT(out_stream);
+  *out_stream = NULL;
+  IREE_TRACE_ZONE_BEGIN(z0);
+
+  iree_hal_streaming_stream_t* stream = NULL;
+  iree_status_t status = iree_hal_streaming_stream_initialize(
+      flags, priority, host_allocator, &stream);
 
   hrx_queue_t default_queue =
       context->default_stream
           ? hrx_stream_get_queue(context->default_stream->hrx_stream)
           : NULL;
-  iree_status_t status = iree_hal_streaming_queue_pool_acquire(
-      context->device_entry->queue_pool, queue_params, default_queue,
-      &stream->queue_lease);
-  hrx_queue_t hrx_queue =
-      iree_hal_streaming_queue_lease_queue(&stream->queue_lease);
   if (iree_status_is_ok(status)) {
-    status = HRX_CALL(
-        hrx_stream_create(hrx_queue, /*flags=*/0, &stream->hrx_stream));
+    status = iree_hal_streaming_queue_pool_acquire(
+        context->device_entry->queue_pool, queue_params, default_queue,
+        &stream->queue_lease);
+  }
+  if (iree_status_is_ok(status)) {
+    status = HRX_CALL(hrx_stream_create(
+        iree_hal_streaming_queue_lease_queue(&stream->queue_lease),
+        /*flags=*/0, &stream->hrx_stream));
   }
 
   // Register stream with context.
@@ -221,7 +233,45 @@ iree_status_t iree_hal_streaming_stream_create(
 
   if (iree_status_is_ok(status)) {
     *out_stream = stream;
-  } else {
+  } else if (stream) {
+    iree_hal_streaming_stream_destroy(stream);
+  }
+  IREE_TRACE_ZONE_END(z0);
+  return status;
+}
+
+iree_status_t iree_hal_streaming_stream_create_on_queue(
+    iree_hal_streaming_context_t* context, hrx_queue_t queue,
+    iree_hal_streaming_stream_flags_t flags, int priority,
+    iree_allocator_t host_allocator, iree_hal_streaming_stream_t** out_stream) {
+  IREE_ASSERT_ARGUMENT(context);
+  IREE_ASSERT_ARGUMENT(queue);
+  IREE_ASSERT_ARGUMENT(out_stream);
+  *out_stream = NULL;
+  IREE_TRACE_ZONE_BEGIN(z0);
+
+  iree_hal_streaming_stream_t* stream = NULL;
+  iree_status_t status = iree_hal_streaming_stream_initialize(
+      flags, priority, host_allocator, &stream);
+  if (iree_status_is_ok(status)) {
+    stream->owned_queue = queue;
+    status = HRX_CALL(
+        hrx_stream_create(queue, /*flags=*/0, &stream->hrx_stream));
+    if (!iree_status_is_ok(status)) {
+      hrx_queue_release(queue);
+      stream->owned_queue = NULL;
+    }
+  }
+
+  // Register stream with context.
+  if (iree_status_is_ok(status)) {
+    stream->context = context;
+    status = iree_hal_streaming_context_register_stream(context, stream);
+  }
+
+  if (iree_status_is_ok(status)) {
+    *out_stream = stream;
+  } else if (stream) {
     iree_hal_streaming_stream_destroy(stream);
   }
   IREE_TRACE_ZONE_END(z0);
@@ -239,6 +289,10 @@ iree_status_t iree_hal_streaming_stream_select_cooperative_queue_locked(
   }
   hrx_queue_t primary_queue =
       iree_hal_streaming_queue_lease_queue(&stream->queue_lease);
+  if (!primary_queue) {
+    return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
+                            "stream queue cannot dispatch cooperatively");
+  }
   hrx_queue_params_t params;
   IREE_RETURN_IF_ERROR(
       HRX_CALL(hrx_queue_query_params(primary_queue, &params)));
@@ -302,6 +356,10 @@ static void iree_hal_streaming_stream_destroy(
 
   hrx_stream_release(stream->hrx_stream);
   iree_hal_streaming_queue_lease_release(&stream->queue_lease);
+  if (stream->owned_queue) {
+    hrx_queue_release(stream->owned_queue);
+    stream->owned_queue = NULL;
+  }
 
   // Deinitialize synchronization.
   iree_slim_mutex_deinitialize(&stream->mutex);
