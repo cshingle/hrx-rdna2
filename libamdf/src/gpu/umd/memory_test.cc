@@ -113,6 +113,35 @@ TEST(GpuMemoryPairTest, ScopedSdmaUsesPerCommandSystemVisibility) {
   }
 }
 
+TEST(GpuMemoryPairTest, HostCoherentSdmaReportsNoPayloadTransitions) {
+  const amdf_queue_family_info_t family = {
+      .command_type = AMDF_QUEUE_COMMAND_TYPE_GPU_SDMA,
+      .format_version = AMDF_GPU_SDMA_QUEUE_FORMAT_VERSION_1,
+      .format_features = AMDF_GPU_SDMA_FORMAT_FEATURE_HOST_COHERENT_PAYLOAD,
+      .roles = AMDF_QUEUE_ROLE_TRANSFER,
+  };
+  const amdf_memory_site_query_t query = {
+      .access = AMDF_MEMORY_ACCESS_READ | AMDF_MEMORY_ACCESS_WRITE,
+      .flags = AMDF_MEMORY_FLAG_HOST_COHERENT,
+      .queue_family_info = &family,
+  };
+  amdf_memory_site_description_t description = {};
+  ASSERT_EQ(amdf_gpu_umd_memory_describe_site(&query, &description),
+            AMDF_STATUS_OK);
+  EXPECT_EQ(description.capabilities,
+            AMDF_MEMORY_SITE_CAPABILITY_READ | AMDF_MEMORY_SITE_CAPABILITY_WRITE |
+                AMDF_MEMORY_SITE_CAPABILITY_RELEASE_COST_KNOWN |
+                AMDF_MEMORY_SITE_CAPABILITY_ACQUIRE_COST_KNOWN);
+  for (const auto* transition :
+       {&description.release, &description.acquire}) {
+    EXPECT_EQ(transition->kind, AMDF_CACHE_TRANSITION_KIND_NONE);
+    EXPECT_EQ(transition->executor, AMDF_CACHE_TRANSITION_EXECUTOR_NONE);
+    EXPECT_EQ(transition->operation, AMDF_CACHE_OPERATION_NONE);
+  }
+  EXPECT_EQ(description.atomic_reach.scope_32, AMDF_ATOMIC_SCOPE_NONE);
+  EXPECT_EQ(description.atomic_reach.scope_64, AMDF_ATOMIC_SCOPE_NONE);
+}
+
 TEST(GpuMemoryPairTest, SubmissionGcrRequiresKernelPublicationAndKeepsRecipes) {
   amdf_queue_family_info_t family = {
       .command_type = AMDF_QUEUE_COMMAND_TYPE_GPU_SDMA,

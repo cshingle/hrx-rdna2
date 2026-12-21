@@ -525,6 +525,11 @@ enum amdf_gpu_sdma_format_feature_bits_e {
   /// grants neither USER_GCR encoding nor cache transitions for USER
   /// publication.
   AMDF_GPU_SDMA_FORMAT_FEATURE_SUBMISSION_GCR = UINT64_C(1) << 7,
+  /// The engine's accesses to host-coherent memory are host-visible with no
+  /// per-packet field and no stream cache operation. A queue site of such a
+  /// family reports no payload transition. A family that admits USER_GCR must
+  /// not claim this feature: its cache needs explicit acquire and release.
+  AMDF_GPU_SDMA_FORMAT_FEATURE_HOST_COHERENT_PAYLOAD = UINT64_C(1) << 8,
 };
 
 /// First directly published AQL queue format.

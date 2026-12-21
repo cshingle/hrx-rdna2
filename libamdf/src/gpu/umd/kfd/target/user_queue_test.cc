@@ -418,11 +418,16 @@ TEST(KfdTargetUserQueueTest, SdmaFormatsFollowExactIndependentEngineIp) {
       AMDF_GPU_SDMA_FORMAT_FEATURE_FENCE_SYSTEM |
       AMDF_GPU_SDMA_FORMAT_FEATURE_COPY_LINEAR_RECT |
       AMDF_GPU_SDMA_FORMAT_FEATURE_COPY_LINEAR_RECT_WIDE;
+  constexpr amdf_queue_format_features_t kRdna2 =
+      AMDF_GPU_SDMA_FORMAT_FEATURE_COPY_LINEAR_RECT |
+      AMDF_GPU_SDMA_FORMAT_FEATURE_FENCE_MEMORY_TYPE |
+      AMDF_GPU_SDMA_FORMAT_FEATURE_HOST_COHERENT_PAYLOAD;
   constexpr Case kCases[] = {
       {{4, 4, 0, true}, AMDF_GPU_SDMA_FORMAT_FEATURE_COPY_LINEAR_RECT},
       {{4, 4, 2, true}, AMDF_GPU_SDMA_FORMAT_FEATURE_COPY_LINEAR_RECT},
       {{4, 4, 4, true}, AMDF_GPU_SDMA_FORMAT_FEATURE_COPY_LINEAR_RECT},
       {{4, 4, 5, true}, AMDF_GPU_SDMA_FORMAT_FEATURE_COPY_LINEAR_RECT},
+      {{5, 2, 0, true}, kRdna2},
       {{6, 0, 0, true}, kClassic},
       {{6, 0, 1, true}, kClassic},
       {{6, 0, 2, true}, kClassic},
@@ -483,6 +488,8 @@ TEST(KfdTargetUserQueueTest, UnknownSdmaIdentityPreservesComputeFamilies) {
        {amdf_gpu_kfd_ip_version_t{4, 4, 1, true},
         {4, 4, 3, true},
         {4, 3, 2, true},
+        {5, 1, 0, true},
+        {5, 2, 1, true},
         {6, 0, 4, true},
         {6, 1, 5, true},
         {6, 4, 1, true},
