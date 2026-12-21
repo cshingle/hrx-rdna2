@@ -5,7 +5,6 @@
 A public product fork of [ROCm/hrx-system](https://github.com/ROCm/hrx-system)
 developing RDNA2 (GC 10) support. Developed and validated on an RX 6900 XT
 (gfx1030) with an RX 7900 XT (gfx1100) as the regression control.
-Apache-2.0, unchanged.
 
 ### Goals
 1. Boot a production-shaped MoE inference server (llama.cpp style) end to
