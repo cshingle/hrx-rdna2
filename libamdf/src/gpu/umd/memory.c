@@ -74,7 +74,12 @@ amdf_status_t amdf_gpu_umd_memory_describe_site(
            AMDF_CACHE_OPERATIONS_ACQUIRE_FROM_SYSTEM) &&
       (family->cache_transition_kinds & AMDF_CACHE_TRANSITION_KINDS_GLOBAL) !=
           0;
-  if (!scoped_sdma && !(system_cache_format && system_cache_operations)) {
+  const bool coherent_payload_sdma =
+      sdma_format && (family->roles & AMDF_QUEUE_ROLE_TRANSFER) != 0 &&
+      (family->format_features &
+       AMDF_GPU_SDMA_FORMAT_FEATURE_HOST_COHERENT_PAYLOAD) != 0;
+  if (!scoped_sdma && !coherent_payload_sdma &&
+      !(system_cache_format && system_cache_operations)) {
     return amdf_make_api_status(AMDF_STATUS_CODE_UNSUPPORTED);
   }
   amdf_memory_site_description_t description = {0};
@@ -87,6 +92,13 @@ amdf_status_t amdf_gpu_umd_memory_describe_site(
   if (scoped_sdma) {
     // SYS scope belongs to each data command. It needs no separate payload
     // cache operation and makes no claim about atomic reach or completion.
+    description.release.kind = AMDF_CACHE_TRANSITION_KIND_NONE;
+    description.acquire.kind = AMDF_CACHE_TRANSITION_KIND_NONE;
+    description.capabilities |= AMDF_MEMORY_SITE_CAPABILITY_RELEASE_COST_KNOWN |
+                                AMDF_MEMORY_SITE_CAPABILITY_ACQUIRE_COST_KNOWN;
+  } else if (coherent_payload_sdma) {
+    // The engine keeps no cache of host payload: accesses and data-command
+    // fences reach the host without a stream cache operation.
     description.release.kind = AMDF_CACHE_TRANSITION_KIND_NONE;
     description.acquire.kind = AMDF_CACHE_TRANSITION_KIND_NONE;
     description.capabilities |= AMDF_MEMORY_SITE_CAPABILITY_RELEASE_COST_KNOWN |

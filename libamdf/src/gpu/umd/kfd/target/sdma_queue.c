@@ -30,6 +30,15 @@ static bool amdf_gpu_kfd_sdma_format_features(
     *out_features = AMDF_GPU_SDMA_FORMAT_FEATURE_COPY_LINEAR_RECT;
     return true;
   }
+  // RDNA2 parts report SDMA 5.2.0. ROCr and the kernel program this engine's
+  // classic fence memory type and emit no cache operations for user streams,
+  // so it keeps the SDMA 4 rectangle shape and is host-coherent for payload.
+  if (ip->major == 5 && ip->minor == 2 && ip->revision == 0) {
+    *out_features = AMDF_GPU_SDMA_FORMAT_FEATURE_COPY_LINEAR_RECT |
+                    AMDF_GPU_SDMA_FORMAT_FEATURE_FENCE_MEMORY_TYPE |
+                    AMDF_GPU_SDMA_FORMAT_FEATURE_HOST_COHERENT_PAYLOAD;
+    return true;
+  }
   if (ip->major == 6 && ((ip->minor == 0 && ip->revision <= 3) ||
                          (ip->minor == 1 && ip->revision <= 4) ||
                          (ip->minor == 4 && ip->revision == 0))) {
