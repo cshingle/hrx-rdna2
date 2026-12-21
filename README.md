@@ -22,15 +22,28 @@ developing RDNA2 (GC 10) support. Developed and validated on an RX 6900 XT
 - Individual fixes may be proposed upstream as standalone bug reports or
   pull requests; the fork does not depend on upstream acceptance.
 
-### Status (2026-12-20)
+### Status (2026-12-21)
 - gfx1030 server boots and serves under HRX: chat and MTP speculative
   decode work, with measured parity against stock ROCm on decode, matmul
-  compute, and copy bandwidth.
-- Open: MoE-streamed prefill trails stock by ~3x; restoring the
-  stream-level SDMA transfer export (hipHRXStreamCreateTransfer) is the
-  next fix.
+  compute, copy bandwidth, and - as of today - prefill (within 1.6% at
+  16k/33k/66k prompts).
+- The ~3x prefill gap is found and worked around: the prompt-end readback
+  burst is contiguous 3 MiB DeviceToHost copies queued on the compute
+  stream, which run at ~30 MB/s under HRX against ~6 GB/s on stock. The
+  consumer-side workaround (route those reads through a copy kernel) is
+  measured; the DMA-path fix itself belongs upstream.
+- The stream-level SDMA transfer export shipped: hipHRXStreamCreateTransfer
+  binds a stream to the device's transfer queue, and RDNA2's SDMA 5.2.0
+  host-coherent payload is now described. Both are offered upstream from
+  this fork as `pr/hip-transfer-streams` and
+  `pr/sdma-5-2-0-host-coherent-payload`.
+- Open upstream: the compute-stream D2H DMA cost above, and the gfx1030
+  queue-class budget - the family exposes one indivisible execution
+  resource, so the least-priority queue class is refused once other
+  classes are held.
 - Coverage added here: unaligned wide-access conformance tests in
-  `libhrx/cts`; the CTS queue tier passes on gfx1030.
+  `libhrx/cts`, the SDMA 5.2.0 format and memory-site unit tests, and the
+  `hip_transfer_stream_test` CTS; the CTS queue tier passes on gfx1030.
 
 **[Documentation](https://rocm.github.io/hrx-system/loom/) ·
 [Get the SDK](https://rocm.github.io/hrx-system/loom/getting-started/acquiring-loom/) ·
