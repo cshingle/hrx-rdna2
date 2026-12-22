@@ -29,21 +29,52 @@ this fork's RDNA2 work changes them (one host-tools build flag aside).
 - Individual fixes may be proposed upstream as standalone bug reports or
   pull requests; the fork does not depend on upstream acceptance.
 
-### Status (2026-12-21)
+### Status (2026-12-22)
 - gfx1030 server boots and serves under HRX: chat and MTP speculative
-  decode work, with measured parity against stock ROCm on decode, matmul
-  compute, copy bandwidth, and - as of today - prefill (within 1.6% at
-  16k/33k/66k prompts).
+  decode work, with measured parity against stock ROCm on matmul compute
+  and copy bandwidth, prefill within 1% at 16k/33k/66k prompts (table
+  below), and decode indistinguishable between the two runtimes.
 - The ~3x prefill gap is found and worked around: the prompt-end readback
   burst is contiguous 3 MiB DeviceToHost copies queued on the compute
   stream, which run at ~30 MB/s under HRX against ~6 GB/s on stock. The
   consumer-side workaround (route those reads through a copy kernel) is
   measured; the DMA-path fix itself belongs upstream.
+
+  Prefill, same binary and server config, HRX against stock ROCm
+  (`GGML_CUDA_HRX_GET_KERNEL=1` on the HRX arm, no measurement instruments
+  on either arm, one request at a time):
+
+  | prompt tokens | stock | HRX, knob off | HRX, knob on | knob on vs stock |
+  |---:|---:|---:|---:|---:|
+  | 16,363 | 10,476 ms (n=12) | 13,300 ms (est.) | 10,553 ms (n=13) | +0.74 % (CI 0.10-1.38) |
+  | 33,934 | 22,923 ms (n=2) | 31,546 ms | 22,991 ms (n=2) | +0.29 % (CI -0.40..+0.98) |
+  | 68,993 | 45,044 ms (n=2) | ~53,900 ms (est.) | 45,476 ms (n=2) | +0.96 % (CI 0.19-1.74) |
+
+  The 16k row pools three windows (two on an older base, one on `main`); the
+  34k and 69k rows are from the older base only. Read it this way: the knob
+  removes the stall (2.8 s at 16k, 8.6 s at 34k, 8.8 s at 69k), and what is
+  left is a residual under 1.5%.
+
+  Why a single run cannot settle the residual: HRX prompt time is tight
+  (10,509-10,605 ms, sd 32 ms over 13 reps on three bases) while stock swings
+  10,345-10,558 ms (2%) with the window it runs in. A stock run in a fast
+  window makes the gap look like 1.7%; a stock run in a slow window makes it
+  look like 0.3%. The pooled figure and its interval are the honest statement.
+  Not measured since the knob landed: prompts under 8k, and 128k.
 - The stream-level SDMA transfer export shipped: hipHRXStreamCreateTransfer
   binds a stream to the device's transfer queue, and RDNA2's SDMA 5.2.0
   host-coherent payload is now described. Both are offered upstream from
   this fork as `pr/hip-transfer-streams` and
   `pr/sdma-5-2-0-host-coherent-payload`.
+- Open here, cause not established: on the `main`-based build the HRX arm's
+  whole-request wall ran 14.4 and 16.6 s above its own prompt eval time in two
+  reps, against 1.0 and 0.9 s on stock, with the HRX expert pool doing about
+  2x the probes (1.26M against 0.63M) and 1.5x the fills (35.8k against 23.5k)
+  of the same request. Earlier windows sometimes matched (11.5 s against
+  11.5 s), so this is not constant. Prompt eval time is not affected, so the
+  prefill table above stands; the missing time is outside that measurement and
+  needs per-request timestamps (queue, prompt start and end, decode end)
+  before anything is claimed about it.
 - Open upstream: the compute-stream D2H DMA cost above, and the gfx1030
   queue-class budget - the family exposes one indivisible execution
   resource, so the least-priority queue class is refused once other
