@@ -511,6 +511,39 @@ hrx_cc_test(
     ] + _HIP_TEST_DEPS,
 )
 
+# host-side only: the read shape is queued with stream memsets, so no kernel image
+hrx_cc_test(
+    name = "hip_device_stream_d2h_test",
+    srcs = ["device_stream_d2h_test.cpp"],
+    copts = ["-Wno-attributes"],
+    data = [_HIP_RUNTIME],
+    env = _HIP_RUNTIME_ENV,
+    resource_group = AMD_GPU_CTS_RESOURCE_GROUP,
+    sanitizer_suppressions = hsa_suppressions,
+    tags = AMD_GPU_CTS_TAGS,
+    target_compatible_with = _HIP_GPU_CTS_COMPATIBILITY,
+    deps = [
+        "//libhrx/cts/core:amdgpu_test_data",
+        "//libhrx/src/binding/hip:hip_dso_test_util",
+    ] + _HIP_TEST_DEPS,
+)
+
+hrx_cc_test(
+    name = "hip_device_event_bracket_test",
+    srcs = ["device_event_bracket_test.cpp"],
+    copts = ["-Wno-attributes"],
+    data = [_HIP_RUNTIME],
+    env = _HIP_RUNTIME_ENV,
+    resource_group = AMD_GPU_CTS_RESOURCE_GROUP,
+    sanitizer_suppressions = hsa_suppressions,
+    tags = AMD_GPU_CTS_TAGS,
+    target_compatible_with = _HIP_GPU_CTS_COMPATIBILITY,
+    deps = [
+        "//libhrx/cts/core:amdgpu_test_data",
+        "//libhrx/src/binding/hip:hip_dso_test_util",
+    ] + _HIP_TEST_DEPS,
+)
+
 hrx_cc_test(
     name = "hip_blocking_printf_stress_test",
     srcs = [
