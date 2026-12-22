@@ -83,6 +83,26 @@ this fork's RDNA2 work changes them (one host-tools build flag aside).
   `libhrx/cts`, the SDMA 5.2.0 format and memory-site unit tests, and the
   `hip_transfer_stream_test` CTS; the CTS queue tier passes on gfx1030.
 
+### Config that affects performance
+The readback workaround is a knob in the consumer (the llama.cpp fork's ggml
+CUDA/HIP backend), not in HRX:
+
+- `GGML_CUDA_HRX_GET_KERNEL`: a D2H tensor read into a pinned host
+  destination takes the copy-kernel route instead of the DMA when the
+  process runs under the HRX runtime, because a D2H DMA queued on a busy
+  compute stream runs at ~30 MB/s here against ~6 GB/s on stock (the Status
+  table above). Default off in that fork; its RDNA2 launchers set it to 1.
+  Set to `0` to force the DMA, e.g. to A/B a runtime-side fix. Inert under
+  the stock runtime; a pageable destination takes the DMA either way;
+  reads below the kernel's minimum fall to the DMA as well.
+- The SDMA transfer-queue variant of the same read
+  (`hipHRXStreamCreateTransfer`) was measured too: functional, no gain at
+  16k/33k/66k prompts or at 512-token decode, so it was not adopted.
+
+The real fix is runtime-side: a D2H DMA queued on a busy compute stream
+should reach the rate it reaches on an idle one. When that lands, the
+launchers can drop the knob.
+
 **[Documentation](https://rocm.github.io/hrx-system/loom/) ·
 [Get the SDK](https://rocm.github.io/hrx-system/loom/getting-started/acquiring-loom/) ·
 [Build from source](BUILDING.md)**
