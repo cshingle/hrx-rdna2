@@ -103,6 +103,62 @@ The real fix is runtime-side: a D2H DMA queued on a busy compute stream
 should reach the rate it reaches on an idle one. When that lands, the
 launchers can drop the knob.
 
+### How we run it
+
+The setup behind the table above, so others can start from the same point.
+Nothing here is system-side: HRX is a userspace runtime preloaded over stock
+ROCm, so the kernel (Ubuntu, 7.0.0-44-generic) and the amdgpu driver keep
+their stock configuration.
+
+Box: RX 6900 XT (gfx1030) as the test card, RX 7900 XT (gfx1100) as the
+regression control, ROCm 7.2.4 (HIP and hsa-runtime).
+
+Build the HIP runtime library from this repo:
+
+    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_C_COMPILER=/opt/rocm/lib/llvm/bin/clang \
+        -DCMAKE_CXX_COMPILER=/opt/rocm/lib/llvm/bin/clang++
+    cmake --build build --target libhrx_src_binding_hip_amdhip64 -j
+
+The artifact is `build/libhrx/src/binding/hip/libamdhip64.so.7`. It
+enumerates cards the way stock does; the device ordinal and the preload are
+a pair, a wrong pair silently falls back to CPU.
+
+Avalon side: Avalon main at `9caf3ee2b` plus the two commits on the
+`hrx-readback-knob` branch of cshingle/Avalon - `05000bf0b` (the
+`GGML_CUDA_HRX_GET_KERNEL` knob above) and `595304da4` (a byte-for-byte
+readback test that runs under both runtimes). Built with `cmake -DGGML_HIP=ON`
+(Release) against ROCm 7.2.4. The same llama-server binary serves both
+columns of the table: the HRX column preloads the library above, the ROCm
+column runs without it.
+
+Launch config that reached the table's numbers:
+
+    HIP_VISIBLE_DEVICES=0 \
+    LD_PRELOAD=build/libhrx/src/binding/hip/libamdhip64.so.7 \
+    HIP_ENABLE_DEFERRED_LOADING=0 \
+    GGML_CUDA_MOE_CACHE_RESERVE_MB=1024 \
+    GGML_CUDA_HRX_GET_KERNEL=1 \
+    llama-server \
+        -m Qwen3.8-Flash-Next-Avalon-IQ3KS-00001-of-00033.gguf \
+        --mmproj mmproj-F16.gguf --no-mmproj-offload --image-min-tokens 1024 \
+        -c 262144 -b 32768 -ub 16384 -fa on -ctk q8_0 -ctv q4_0 \
+        --jinja --metrics --parallel 1 \
+        -md mtp-Qwen3.8-Flash-Next-shared-IQ3K-IQ4NL-FR65k.gguf \
+        --spec-type ngram-simple,draft-mtp -ubd 256 -ctkd q8_0 -ctvd q8_0 \
+        -cram 0
+
+The choices that mattered on the 16 GiB card: `-ub 16384` (not the 32768 the
+24 GiB card runs), `-cram 0` (host KV cache RAM competes with the hosted-MoE
+expert pool on a card this size), and the readback knob above - without it,
+HRX prefill loses 2.8 s to 8.8 s per prompt to the D2H stall described in
+this section's opening table.
+
+The gfx1030 blit kernel source is `runtime/src/iree/hal/driver/amd/gpu/queue/`
+`blit.c`, two directories above the `builtin/blit_gfx1030.inl` that embeds
+the result. The C is arch-neutral; the gfx1030 part comes from the compile
+step documented in the `.inl` header.
+
 **[Documentation](https://rocm.github.io/hrx-system/loom/) ·
 [Get the SDK](https://rocm.github.io/hrx-system/loom/getting-started/acquiring-loom/) ·
 [Build from source](BUILDING.md)**

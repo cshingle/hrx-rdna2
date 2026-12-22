@@ -1,5 +1,5 @@
 // Raw gfx1030 blit kernel: RDNA2 replacement for builtin/blit.loom.
-// Regenerate from blit.c with:
+// Regenerate from ../blit.c with:
 //   clang -x c++ -target amdgcn-amd-amdhsa -mcpu=gfx1030 -O2 -c blit.c -o blit.o
 //   lld -flavor gnu -o blit-gfx1030.hsaco --build-id=none blit.o
 // then embed .text bytes and the kernel_code resource fields.
