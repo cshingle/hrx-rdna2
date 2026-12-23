@@ -15,7 +15,8 @@
 set -uo pipefail
 arm=${1:?usage: census-16k.sh hrx|stock}
 PORT=${PORT:-9932}
-OUT=$HOME/.cache/avalon/hrx-census
+OUT=${OUT:-$HOME/.cache/avalon/hrx-census}
+EXTRA=${EXTRA:-}                       # extra server flags, forwarded through the launcher
 PROBES=$HOME/git/hrx-system/gfx1030-probes
 SHIM=$PROBES/alloc-shim.so
 HRX_LIB=$HOME/.cache/avalon/hrx-cmake/libhrx/src/binding/hip/libamdhip64.so.7.9999.0
@@ -24,26 +25,26 @@ REQ=${REQ:-$HOME/.cache/avalon/hrx-sizes/req-16000.json}
 mkdir -p "$OUT"
 ss -tln 2>/dev/null | grep -q ":$PORT " && { echo "port $PORT already listening"; exit 2; }
 # the hrx launcher now defaults the readback knob to 1; a knob-off pass must export GGML_CUDA_HRX_GET_KERNEL=0
-hk=unset; [ "$arm" = hrx ] && hk="${GGML_CUDA_HRX_GET_KERNEL:-1}"
-echo "$arm: knobs: GET_SDMA=${GGML_CUDA_HRX_GET_SDMA:-unset} GET_KERNEL=$hk ZONE_XFER=${GGML_CUDA_MOE_ZONE_XFER:-unset} WAIT_YIELD=${GGML_CUDA_MOE_WAIT_YIELD:-unset}"
+hk=unset; hs=unset; [ "$arm" = hrx ] && { hk="${GGML_CUDA_HRX_GET_KERNEL:-1}"; hs="${SDMA:-1}"; }
+echo "$arm: knobs: GET_SDMA=$hs GET_KERNEL=$hk ZONE_XFER=${GGML_CUDA_MOE_ZONE_XFER:-unset} WAIT_YIELD=${GGML_CUDA_MOE_WAIT_YIELD:-unset}"
 [ -f "$SHIM" ] || { echo "missing shim: $SHIM (gcc -O2 -D__HIP_PLATFORM_AMD__ -shared -fPIC -o alloc-shim.so alloc-shim.c -I/opt/rocm/include -ldl -lpthread)"; exit 2; }
 [ -f "$REQ" ]  || { echo "missing request: $REQ"; exit 2; }
 [ "$arm" != hrx ] || [ -f "$HRX_LIB" ] || { echo "missing lib: $HRX_LIB"; exit 2; }
 
-log=$OUT/$arm.log
-reqout=$OUT/$arm-request.txt
-busy=$OUT/busy-$arm.csv
+log=$OUT/${arm}${LABEL:+-$LABEL}.log
+reqout=$OUT/${arm}${LABEL:+-$LABEL}-request.txt
+busy=$OUT/busy-${arm}${LABEL:+-$LABEL}.csv
 : > "$log"
 
 if [ "$arm" = hrx ]; then
   extra="$SHIM"; [ "${NOSHIM:-0}" = 1 ] && extra=""
   env AVALON_HRX_LIB="$HRX_LIB" GGML_CUDA_HRX_SDMA="${SDMA:-1}" GGML_CUDA_MK=0 \
       GGML_CUDA_HRX_GET_KERNEL="$hk" AVALON_HRX_PRELOAD_EXTRA="$extra" AVALON_HRX_RDNA2_PORT=$PORT \
-      "$HOME/git/Avalon-stable/run-rdna2-hrx.sh" > "$log" 2>&1 &
+      "$HOME/git/Avalon-stable/run-rdna2-hrx.sh" $EXTRA > "$log" 2>&1 &
 else
   stock_pre="$SHIM"; [ "${NOSHIM:-0}" = 1 ] && stock_pre=""
   env LD_PRELOAD="$stock_pre" AVALON_RDNA2_PORT=$PORT \
-      "$HOME/git/Avalon-stable/run-rdna2.sh" > "$log" 2>&1 &
+      "$HOME/git/Avalon-stable/run-rdna2.sh" $EXTRA > "$log" 2>&1 &
 fi
 pid=$!   # the launcher execs the server, so this pid is the server
 
@@ -92,7 +93,8 @@ body["temperature"] = 0      # greedy: content cmp only means something if sampl
 t0 = time.time()
 try:
     with urllib.request.urlopen(f"http://127.0.0.1:{port}/completion",
-                                json.dumps(body).encode(), timeout=600) as r:
+                                json.dumps(body).encode(),
+                                timeout=float(os.environ.get("REQ_TIMEOUT", 600))) as r:
         d = json.load(r)
 except Exception as e:
     print(f"{arm}: FAILED {type(e).__name__} {e} after {time.time()-t0:.1f}s")

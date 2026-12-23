@@ -55,6 +55,7 @@ static size_t busy_bytes = 8ull * 1024 * (1 << 20);
 static int busy_kind = 1;                       // 0 memset, 1 kernel, 2 mixed
 static long long spin_cycles = 3000 * 2300;
 static int nlaunch = 4;
+static int backlog = 0;                         // pending small launches ahead of the copies
 static float * spin_out = nullptr;
 
 static void enqueue_spin(hipStream_t s) {
@@ -96,12 +97,16 @@ static void burst_shape(hipStream_t s, hipStream_t f, void * dsrc, void * pinned
             for (int i = 0; i < 300; i++)
                 hipMemcpyAsync((char *)dfill + (i % 2) * (4 << 20), pageable, 4 << 20,
                                hipMemcpyHostToDevice, f);
+        if (backlog) {   // deep queue ahead of the copies, like the server backlog at prompt end
+            for (int i = 0; i < backlog; i++) spin<<<1, 64, 0, s>>>(spin_cycles / 1000, spin_out);
+            if (hipGetLastError() != hipSuccess) { fprintf(stderr, "backlog launch\n"); return; }
+        }
         for (int k = 0; k < N; k++) {
             if (busy_kind == 3) spin<<<64, 256, 0, s>>>(spin_cycles / 10, spin_out);
             CK(hipMemcpyAsync((char *)pinned + k * csz, (char *)dsrc + csz, csz,
                               hipMemcpyDeviceToHost, s));
         }
-        CK(hipStreamSynchronize(s));
+        if (s) CK(hipStreamSynchronize(s)); else CK(hipDeviceSynchronize());
         t.push_back(now_ms() - t0);
         if (f) CK(hipStreamSynchronize(f));
     }
@@ -131,6 +136,7 @@ int main(int argc, char ** argv) {
     const char * mode = argc > 3 ? argv[3] : "kernel";
     int burst = 0;
     bool sampler = false;
+    bool legacy = false;                        // burst on the legacy default stream (server's launch family)
     if (!strcmp(mode, "kernel")) busy_kind = 1;
     else if (!strcmp(mode, "memset")) busy_kind = 0;
     else if (!strcmp(mode, "mixed")) busy_kind = 2;
@@ -139,25 +145,29 @@ int main(int argc, char ** argv) {
     else if (!strcmp(mode, "server")) { burst = 2; busy_kind = 3; }
     else if (!strcmp(mode, "sample")) { burst = 1; busy_kind = 0; sampler = true; }
     else if (!strcmp(mode, "samplefill")) { burst = 2; busy_kind = 0; sampler = true; }
+    else if (!strcmp(mode, "legacy")) { burst = 1; busy_kind = 3; legacy = true; }
+    else if (!strcmp(mode, "legacyfill")) { burst = 2; busy_kind = 3; legacy = true; }
     else { fprintf(stderr, "bad mode %s\n", mode); return 2; }
     if (const char * us = getenv("SPIN_US")) spin_cycles = atoll(us) * 2300;
     if (const char * n = getenv("NLAUNCH")) nlaunch = atoi(n);
+    if (const char * b = getenv("BACKLOG")) backlog = atoi(b);
 
     CK(hipSetDevice(ord));
     hipDeviceProp_t prop;
     CK(hipGetDeviceProperties(&prop, ord));
-    printf("probe: device=%s (%s) busy=%.1f GiB mode=%s spin_us=%lld nlaunch=%d\n",
+    printf("probe: device=%s (%s) busy=%.1f GiB mode=%s spin_us=%lld nlaunch=%d backlog=%d\n",
            prop.name, prop.gcnArchName, (double)busy_bytes / (1024.0 * (1 << 20)),
-           mode, spin_cycles / 2300, nlaunch);
+           mode, spin_cycles / 2300, nlaunch, backlog);
 
-    hipStream_t s;
-    CK(hipStreamCreate(&s));
+    hipStream_t s = nullptr;
+    if (!legacy) CK(hipStreamCreate(&s));
     const size_t maxsz = 16 * (1 << 20), chunk = 64 * (1 << 20);
     const size_t off = chunk, devsz = chunk + maxsz;
     void *d1, *d2, *host;
     CK(hipMalloc(&d1, devsz)); CK(hipMalloc(&d2, devsz));
     CK(hipHostMalloc(&host, maxsz, 0)); CK(hipMalloc(&spin_out, 4096));
-    CK(hipMemsetAsync(d1, 0x5a, devsz, s)); CK(hipStreamSynchronize(s));
+    CK(hipMemsetAsync(d1, 0x5a, devsz, s));
+    if (s) CK(hipStreamSynchronize(s)); else CK(hipDeviceSynchronize());
 
     if (burst) {
         std::vector<std::thread> spinners;
@@ -181,7 +191,8 @@ int main(int argc, char ** argv) {
             void * big = nullptr;
             size_t bytes = (size_t)atoll(p) * (1 << 20);
             CK(hipMalloc(&big, bytes));
-            CK(hipMemsetAsync(big, 0x7, bytes, s)); CK(hipStreamSynchronize(s));
+            CK(hipMemsetAsync(big, 0x7, bytes, s));
+            if (s) CK(hipStreamSynchronize(s)); else CK(hipDeviceSynchronize());
             printf("pressure: %zu MiB allocated\n", bytes >> 20);
             burst_shape(s, fs, d1, pinned, pageable, d2, mode);
             hipFree(big);
@@ -193,7 +204,8 @@ int main(int argc, char ** argv) {
         for (auto & t : spinners) t.join();
         hipHostFree(pinned); free(pageable);
         if (fs) hipStreamDestroy(fs);
-        hipFree(spin_out); hipFree(d1); hipFree(d2); hipHostFree(host); hipStreamDestroy(s);
+        hipFree(spin_out); hipFree(d1); hipFree(d2); hipHostFree(host);
+        if (s) hipStreamDestroy(s);
         return 0;
     }
 

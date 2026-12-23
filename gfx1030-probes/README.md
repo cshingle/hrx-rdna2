@@ -12,9 +12,14 @@ Server-side harness
   family each copy rode (`alloc-shim.c`, preloaded, SIGUSR1 dump) and
   whether the GPU was busy while the host waited (`busy-sample.sh`).
   It references the campaign's Avalon launchers; point it at yours.
+  Per-arm overrides: OUT, PORT, LABEL (keeps each arm's own log), EXTRA
+  (extra server flags), REQ_TIMEOUT; the knobs: line prints resolved values.
 - `bench-7900.sh`: one bench pass on the RDNA3 control card under one HRX
   lib, with the per-lib device-ordinal probe (the ordinal and the preload
   are a pair; wrong pair = silent CPU fallback).
+- `fill-ab-7900.sh`: the D2H fill-contention A/B (stock / fork / upstream)
+  on the RDNA3 card - the shape where HRX serializes at full rate; on
+  gfx1030 run `d2h-hip fill` instead.
 - `pr-test-legs.sh`: the readback-knob legs (stock / HRX DMA / HRX
   knob=1) against a built `test-hrx-readback`.
 
@@ -23,9 +28,12 @@ Standalone copy probes (no bazel, link or preload by hand)
   with <<< >>>, so LD_PRELOAD swaps the runtime under test. Modes:
   kernel|memset|mixed busy, burst (72 x 3 MiB pinned D2H), fill (adds a
   pageable H2D fill stream), server (fill + a spin per copy),
-  sample|samplefill (a second thread hammering tiny kernels - the on-card
-  sampling shape); env PRESSURE (VRAM GiB held) and CPULOAD (host spinner
-  threads).
+  legacy|legacyfill (the same burst on the LEGACY default stream, the
+  family a server fills with launches), sample|samplefill (a second
+  thread hammering tiny kernels - the on-card sampling shape); env
+  PRESSURE (VRAM GiB held), CPULOAD (host spinner threads), BACKLOG
+  (N tiny launches queued ahead of the copies). None of these shapes
+  reproduced the server's crawl - that needs the real server.
 - `d2h-probe.cpp`: same shapes through dlopen, so it runs against any
   libamdhip64 without linking it.
 - `busy-kernel.hip`: the clock64 spin kernel used by the kernel-busy legs.
