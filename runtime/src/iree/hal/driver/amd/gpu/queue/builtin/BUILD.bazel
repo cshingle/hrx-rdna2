@@ -26,6 +26,8 @@ package(
     licenses = ["notice"],
 )
 
+exports_files(["blit_gfx1030.inl"])
+
 # Both protocols use the blit, fixup and control entries from the AQL image.
 # PM4 needs only its grid writer in addition to those shared entries.
 _SOURCES = {
