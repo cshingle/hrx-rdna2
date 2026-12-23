@@ -3,6 +3,10 @@
 //   clang -x c++ -target amdgcn-amd-amdhsa -mcpu=gfx1030 -O2 -c blit.c -o blit.o
 //   lld -flavor gnu -o blit-gfx1030.hsaco --build-id=none blit.o
 // then embed .text bytes and the kernel_code resource fields.
+// One word is patched by hand after that: the 16-byte copy's alignment test,
+// v_and_b32 v1, 15, v1 (0x3602028f) -> v_and_b32 v1, 0, v1 (0x36020280), so
+// unaligned addresses also take global_load/store_dwordx4 instead of 16 single
+// bytes (~25 MB/s to host memory). The compute queues run in unaligned mode.
 static const uint32_t iree_hal_amd_gpu_gfx10_blit_code[] = {
   0xf4080702, 0xfa000040, 0xbf8cc07f, 0xbf091d08, 0xbf8501e1, 0xbfa10001, 0xf40c0302, 0xfa000000,
   0xf40c0502, 0xfa000020, 0xbe800307, 0xbe870380, 0x341a0084, 0x8f828a06, 0xbea70307, 0xbe850307,
@@ -52,7 +56,7 @@ static const uint32_t iree_hal_amd_gpu_gfx10_blit_code[] = {
   0x0149004b, 0xbf8c3f70, 0xdc608000, 0x007d0301, 0xbed13f51, 0xbf88ff27, 0x876a0b7e, 0xbf860015,
   0x3606168f, 0xbed2037e, 0x7dea0680, 0x8952527e, 0xbf880005, 0x7e020300, 0x7e040300, 0x7e060300,
   0xdc788000, 0x007d000b, 0xbed23f52, 0xbf880006, 0x7e200212, 0x7e220225, 0x7e240212, 0x7e260225,
-  0xdc788000, 0x007d100b, 0x887e527e, 0xbf89ff11, 0xbf820000, 0x3802130b, 0xbed2037e, 0x3602028f,
+  0xdc788000, 0x007d100b, 0x887e527e, 0xbf89ff11, 0xbf820000, 0x3802130b, 0xbed2037e, 0x36020280,
   0x7daa0280, 0x8952527e, 0xbf880050, 0xdc208000, 0x017d0009, 0xbf8c3f70, 0xdc608000, 0x007d010b,
   0xdc208001, 0x017d0009, 0xbf8c3f70, 0xdc608001, 0x007d010b, 0xdc208002, 0x017d0009, 0xbf8c3f70,
   0xdc608002, 0x007d010b, 0xdc208003, 0x017d0009, 0xbf8c3f70, 0xdc608003, 0x007d010b, 0xdc208004,
