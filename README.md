@@ -48,17 +48,16 @@ this fork's RDNA2 work changes them (one host-tools build flag aside).
   and on a 6800 XT by bilboquet.
 
   Prefill, same binary and server config, merged lib, prompt_ms medians
-  (2 reps per size; knob-on 1 rep), no measurement instruments, one
-  request at a time, 6900 XT:
+  (2 reps per size), no measurement instruments, one request at a time,
+  6900 XT:
 
-  | prompt tokens | stock | HRX, knob off | HRX, knob on | knob off vs stock |
-  |---:|---:|---:|---:|---:|
-  | 4,995 | 6,018 ms | 5,899 ms | 5,972 ms | -2.0 % |
-  | 68,993 | 44,917 ms | 45,048 ms | 45,106 ms | +0.3 % |
-  | 183,295 | 123,953 ms | 124,565 ms | 124,403 ms | +0.5 % |
+  | prompt tokens | stock | HRX | HRX vs stock |
+  |---:|---:|---:|---:|
+  | 4,995 | 6,018 ms | 5,899 ms | -2.0 % |
+  | 68,993 | 44,917 ms | 45,048 ms | +0.3 % |
+  | 183,295 | 123,953 ms | 124,565 ms | +0.5 % |
 
-  Read it this way: with the blit fix, knob off matches knob on within
-  +-0.3 % at every size, and HRX tracks stock within 0.5 %. The knob-era
+  Read it this way: with the blit fix, HRX tracks stock within 0.5 %. The
   loss this replaced was 2.8 s at 16k, 8.6 s at 34k and 8.8 s at 69k per
   prompt on the same binary. The 5k row swings a few percent with the
   window like everything on this box; 66k and 172k repeated within 0.3 %.
@@ -85,25 +84,20 @@ this fork's RDNA2 work changes them (one host-tools build flag aside).
   `hip_transfer_stream_test` CTS; the CTS queue tier passes on gfx1030.
 
 ### Config that affects performance
-The readback workaround is a knob in the consumer (the llama.cpp fork's ggml
-CUDA/HIP backend), not in HRX:
-
-- `GGML_CUDA_HRX_GET_KERNEL`: a D2H tensor read into a pinned host
-  destination takes the copy-kernel route instead of the DMA when the
-  process runs under the HRX runtime. Not needed since the blit fix in
-  the Status section (measured equal within noise), but kept as
-  protection for a run against an unpatched HRX lib. Default off in that
-  fork; its RDNA2 launchers set it to 1, which costs nothing on a
-  patched lib. Set to `0` to force the DMA. Inert under the stock
-  runtime; a pageable destination takes the DMA either way; reads below
-  the kernel's minimum fall to the DMA as well.
-- The SDMA transfer-queue variant of the same read
+- The SDMA transfer-queue variant of the D2H tensor readback
   (`hipHRXStreamCreateTransfer`) was measured too: functional, no gain at
   16k/33k/66k prompts or at 512-token decode, so it was not adopted.
 
 The fix was runtime-side and it landed in this fork: one ISA word in the
 fork's own blit kernel (PR #1). It was never the DMA that was slow - the
 DMA never ran these reads; the promoted blit program took the byte path.
+
+Historical: while the byte fallback was live, the Avalon fork carried a
+knob (`GGML_CUDA_HRX_GET_KERNEL`) that routed those reads through a copy
+kernel. With the kernel fixed, the knob measured identical to the DMA
+(within 0.3 %), so it was retired on 2026-12-24 rather than kept as a
+second readback route for the sake of an unpatched runtime. It never
+went upstream, so there is nothing to undo there.
 
 ### How we run it
 
@@ -126,10 +120,12 @@ The artifact is `build/libhrx/src/binding/hip/libamdhip64.so.7`. It
 enumerates cards the way stock does; the device ordinal and the preload are
 a pair, a wrong pair silently falls back to CPU.
 
-Avalon side: Avalon main at `9caf3ee2b` plus the two commits on the
-`hrx-readback-knob` branch of cshingle/Avalon - `05000bf0b` (the
-`GGML_CUDA_HRX_GET_KERNEL` knob above) and `595304da4` (a byte-for-byte
-readback test that runs under both runtimes). Built with `cmake -DGGML_HIP=ON`
+Avalon side: Avalon main at `9caf3ee2b`. The table's runs used a build
+carrying the retired `GGML_CUDA_HRX_GET_KERNEL` readback knob (the
+`hrx-readback-knob` branch of cshingle/Avalon) with the knob left off;
+the knob measured identical to the DMA on the patched lib, so the branch
+was retired the same day as this table, never merged upstream.
+Built with `cmake -DGGML_HIP=ON`
 (Release) against ROCm 7.2.4. The same llama-server binary serves both
 columns of the table: the HRX column preloads the library above, the ROCm
 column runs without it.
@@ -140,7 +136,6 @@ Launch config that reached the table's numbers:
     LD_PRELOAD=build/libhrx/src/binding/hip/libamdhip64.so.7 \
     HIP_ENABLE_DEFERRED_LOADING=0 \
     GGML_CUDA_MOE_CACHE_RESERVE_MB=1024 \
-    GGML_CUDA_HRX_GET_KERNEL=1 \
     llama-server \
         -m Qwen3.8-Flash-Next-Avalon-IQ3KS-00001-of-00033.gguf \
         --mmproj mmproj-F16.gguf --no-mmproj-offload --image-min-tokens 1024 \
@@ -151,10 +146,8 @@ Launch config that reached the table's numbers:
         -cram 0
 
 The choices that mattered on the 16 GiB card: `-ub 16384` (not the 32768 the
-24 GiB card runs), `-cram 0` (host KV cache RAM competes with the hosted-MoE
-expert pool on a card this size), and the readback knob above - a belt: it
-costs nothing on a patched lib, and without the lib fix it is what keeps
-prefill from losing 2.8 s to 8.8 s per prompt.
+24 GiB card runs) and `-cram 0` (host KV cache RAM competes with the hosted-MoE
+expert pool on a card this size).
 
 The gfx1030 blit kernel source is
 `runtime/src/iree/hal/driver/amd/gpu/queue/builtin/blit_gfx1030.c`, next
