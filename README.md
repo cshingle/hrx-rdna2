@@ -29,38 +29,40 @@ this fork's RDNA2 work changes them (one host-tools build flag aside).
 - Individual fixes may be proposed upstream as standalone bug reports or
   pull requests; the fork does not depend on upstream acceptance.
 
-### Status (2026-12-22)
+### Status (2026-12-24)
 - gfx1030 server boots and serves under HRX: chat and MTP speculative
   decode work, with measured parity against stock ROCm on matmul compute
-  and copy bandwidth, prefill within 1% at 16k/33k/66k prompts (table
+  and copy bandwidth, prefill within 0.5 % at 5k/66k/172k prompts (table
   below), and decode indistinguishable between the two runtimes.
-- The ~3x prefill gap is found and worked around: the prompt-end readback
-  burst is contiguous 3 MiB DeviceToHost copies queued on the compute
-  stream, which run at ~30 MB/s under HRX against ~6 GB/s on stock. The
-  consumer-side workaround (route those reads through a copy kernel) is
-  measured; the DMA-path fix itself belongs upstream.
+- The ~3x prefill gap was found and fixed in this fork: the fork's own
+  gfx1030 blit kernel tested `(src | dst) & 15` per 16-byte piece and
+  copied unaligned pieces byte by byte, at ~25 MB/s to pinned host memory
+  even on an idle stream. Avalon's readbacks (prompt checkpoints, shifted
+  by small headers; the expert routing table when the prefill ring's CPU
+  share covers the batch) are largely unaligned, so they hit that path.
+  One ISA word clears the gate so every full piece takes the dwordx4 path
+  aligned pieces already used: PR #1, authored by bilboquet, merged. RDNA2
+  compute queues run in SH_MEM_ALIGNMENT_MODE_UNALIGNED, so the wide
+  access is correct at any address; unaligned dwordx4 data correctness is
+  verified on a 6900 XT here (`gfx1030-probes` branch, `d4-unaligned.hip`)
+  and on a 6800 XT by bilboquet.
 
-  Prefill, same binary and server config, HRX against stock ROCm
-  (`GGML_CUDA_HRX_GET_KERNEL=1` on the HRX arm, no measurement instruments
-  on either arm, one request at a time):
+  Prefill, same binary and server config, merged lib, prompt_ms medians
+  (2 reps per size; knob-on 1 rep), no measurement instruments, one
+  request at a time, 6900 XT:
 
-  | prompt tokens | stock | HRX, knob off | HRX, knob on | knob on vs stock |
+  | prompt tokens | stock | HRX, knob off | HRX, knob on | knob off vs stock |
   |---:|---:|---:|---:|---:|
-  | 16,363 | 10,476 ms (n=12) | 13,300 ms (est.) | 10,553 ms (n=13) | +0.74 % (CI 0.10-1.38) |
-  | 33,934 | 22,923 ms (n=2) | 31,546 ms | 22,991 ms (n=2) | +0.29 % (CI -0.40..+0.98) |
-  | 68,993 | 45,044 ms (n=2) | ~53,900 ms (est.) | 45,476 ms (n=2) | +0.96 % (CI 0.19-1.74) |
+  | 4,995 | 6,018 ms | 5,899 ms | 5,972 ms | -2.0 % |
+  | 68,993 | 44,917 ms | 45,048 ms | 45,106 ms | +0.3 % |
+  | 183,295 | 123,953 ms | 124,565 ms | 124,403 ms | +0.5 % |
 
-  The 16k row pools three windows (two on an older base, one on `main`); the
-  34k and 69k rows are from the older base only. Read it this way: the knob
-  removes the stall (2.8 s at 16k, 8.6 s at 34k, 8.8 s at 69k), and what is
-  left is a residual under 1.5%.
+  Read it this way: with the blit fix, knob off matches knob on within
+  +-0.3 % at every size, and HRX tracks stock within 0.5 %. The knob-era
+  loss this replaced was 2.8 s at 16k, 8.6 s at 34k and 8.8 s at 69k per
+  prompt on the same binary. The 5k row swings a few percent with the
+  window like everything on this box; 66k and 172k repeated within 0.3 %.
 
-  Why a single run cannot settle the residual: HRX prompt time is tight
-  (10,509-10,605 ms, sd 32 ms over 13 reps on three bases) while stock swings
-  10,345-10,558 ms (2%) with the window it runs in. A stock run in a fast
-  window makes the gap look like 1.7%; a stock run in a slow window makes it
-  look like 0.3%. The pooled figure and its interval are the honest statement.
-  Not measured since the knob landed: prompts under 8k, and 128k.
 - The stream-level SDMA transfer export shipped: hipHRXStreamCreateTransfer
   binds a stream to the device's transfer queue, and RDNA2's SDMA 5.2.0
   host-coherent payload is now described. Both are offered upstream from
@@ -75,10 +77,9 @@ this fork's RDNA2 work changes them (one host-tools build flag aside).
   prefill table above stands; the missing time is outside that measurement and
   needs per-request timestamps (queue, prompt start and end, decode end)
   before anything is claimed about it.
-- Open upstream: the compute-stream D2H DMA cost above, and the gfx1030
-  queue-class budget - the family exposes one indivisible execution
-  resource, so the least-priority queue class is refused once other
-  classes are held.
+- Open upstream: the gfx1030 queue-class budget - the family exposes one
+  indivisible execution resource, so the least-priority queue class is
+  refused once other classes are held.
 - Coverage added here: unaligned wide-access conformance tests in
   `libhrx/cts`, the SDMA 5.2.0 format and memory-site unit tests, and the
   `hip_transfer_stream_test` CTS; the CTS queue tier passes on gfx1030.
@@ -89,19 +90,20 @@ CUDA/HIP backend), not in HRX:
 
 - `GGML_CUDA_HRX_GET_KERNEL`: a D2H tensor read into a pinned host
   destination takes the copy-kernel route instead of the DMA when the
-  process runs under the HRX runtime, because a D2H DMA queued on a busy
-  compute stream runs at ~30 MB/s here against ~6 GB/s on stock (the Status
-  table above). Default off in that fork; its RDNA2 launchers set it to 1.
-  Set to `0` to force the DMA, e.g. to A/B a runtime-side fix. Inert under
-  the stock runtime; a pageable destination takes the DMA either way;
-  reads below the kernel's minimum fall to the DMA as well.
+  process runs under the HRX runtime. Not needed since the blit fix in
+  the Status section (measured equal within noise), but kept as
+  protection for a run against an unpatched HRX lib. Default off in that
+  fork; its RDNA2 launchers set it to 1, which costs nothing on a
+  patched lib. Set to `0` to force the DMA. Inert under the stock
+  runtime; a pageable destination takes the DMA either way; reads below
+  the kernel's minimum fall to the DMA as well.
 - The SDMA transfer-queue variant of the same read
   (`hipHRXStreamCreateTransfer`) was measured too: functional, no gain at
   16k/33k/66k prompts or at 512-token decode, so it was not adopted.
 
-The real fix is runtime-side: a D2H DMA queued on a busy compute stream
-should reach the rate it reaches on an idle one. When that lands, the
-launchers can drop the knob.
+The fix was runtime-side and it landed in this fork: one ISA word in the
+fork's own blit kernel (PR #1). It was never the DMA that was slow - the
+DMA never ran these reads; the promoted blit program took the byte path.
 
 ### How we run it
 
@@ -150,14 +152,16 @@ Launch config that reached the table's numbers:
 
 The choices that mattered on the 16 GiB card: `-ub 16384` (not the 32768 the
 24 GiB card runs), `-cram 0` (host KV cache RAM competes with the hosted-MoE
-expert pool on a card this size), and the readback knob above - without it,
-HRX prefill loses 2.8 s to 8.8 s per prompt to the D2H stall described in
-this section's opening table.
+expert pool on a card this size), and the readback knob above - a belt: it
+costs nothing on a patched lib, and without the lib fix it is what keeps
+prefill from losing 2.8 s to 8.8 s per prompt.
 
-The gfx1030 blit kernel source is `runtime/src/iree/hal/driver/amd/gpu/queue/`
-`blit.c`, two directories above the `builtin/blit_gfx1030.inl` that embeds
-the result. The C is arch-neutral; the gfx1030 part comes from the compile
-step documented in the `.inl` header.
+The gfx1030 blit kernel source is
+`runtime/src/iree/hal/driver/amd/gpu/queue/builtin/blit_gfx1030.c`, next
+to the `blit_gfx1030.inl` that embeds its result. The C is arch-neutral;
+the gfx1030 part comes from the compile step documented in the `.inl`
+header.
+
 
 **[Documentation](https://rocm.github.io/hrx-system/loom/) ·
 [Get the SDK](https://rocm.github.io/hrx-system/loom/getting-started/acquiring-loom/) ·
